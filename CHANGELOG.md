@@ -6,8 +6,10 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [1.1.10] — 2026-12-26
+
 ### Fixed
-- **Curve editor: the control-point table headers now line up with their input fields.** The table stretched across the remaining width with its **Temp (°C)** and **Fan (%)** headers at the far left while the input rows and **Add Point** button were centered. Both now share the same leading alignment and column widths, and the table stays compact next to the chart in both custom and preset profiles ([#9](https://github.com/fexxdev/Mystral/issues/9)).
+- **Curve editor: the control-point table headers now line up with their input fields.** The table stretched across the remaining width with its **Temp (°C)** and **Fan (%)** headers at the far left while the input rows and **Add Point** button were centered. Both now share the same leading alignment and column widths, and the table stays compact next to the chart in both custom and preset profiles ([#9](https://github.com/fexxdev/Mystral/issues/9), thanks @Boxer-egg).
 
 ## [1.1.9] — 2026-11-20
 
