@@ -65,7 +65,7 @@ struct CurveEditorView: View {
 
             HStack(alignment: .top, spacing: 20) {
                 curveChart.frame(minWidth: 360, minHeight: 320)
-                curveTable.frame(minWidth: 220)
+                curveTable
             }
         }
     }
@@ -194,14 +194,13 @@ struct CurveEditorView: View {
     }
 
     private var curveTable: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text("Temp (°C)").font(.caption.bold()).frame(width: 80)
-                Text("Fan (%)").font(.caption.bold()).frame(width: 80)
-                Spacer()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Temp (°C)").font(.caption.bold()).frame(width: 80, alignment: .leading)
+                Text("Fan (%)").font(.caption.bold()).frame(width: 80, alignment: .leading)
             }
             ForEach(activeCurve.sortedByTemperature()) { point in
-                HStack {
+                HStack(spacing: 8) {
                     TextField("°C", value: Binding(
                         get: { point.temperature },
                         set: { updatePoint(id: point.id, temperature: $0, fanPercentage: nil) }
