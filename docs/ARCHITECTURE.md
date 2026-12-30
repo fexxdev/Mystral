@@ -68,13 +68,15 @@ The helper does nothing on its own. It reads the SMC when the app asks for readi
 
 It hands the fans back to macOS when:
 
-- the last connection closes, because the app quit or crashed;
-- no message arrived for 8 seconds (`heartbeatTimeout`), because the app hangs. It drops the connection too;
-- three SMC reads in a row failed. It drops the connection too;
-- the Mac is about to sleep, so fans do not stay pinned at the last speed;
+- the connection that controls them closes, because the app quit or crashed;
+- no message arrived for 8 seconds (`heartbeatTimeout`, checked every 2), because the app hangs. It drops the connection too;
+- three SMC reads in a row failed, meaning no temperature or no fan could be read at all. It drops the connection too;
+- the Mac is about to sleep, so fans do not stay pinned at the last speed. Fan commands are ignored from then until the system or the app (`wake`) says that the Mac is awake, or the app's next tick would force the fans again. After wake it drops all connections;
 - it starts or stops itself.
 
 An app that is still there reconnects at its next tick. It takes a new connection to mean that it lost the fans, and sets forced mode again.
+
+The helper handles one message per connection at a time, so a client that sends many cannot hold up the others, the timeout check or the sleep notification.
 
 ### The socket
 
@@ -86,6 +88,7 @@ A message is a 4-byte big-endian length and that many bytes of JSON. The helper 
 |---|---|---|
 | `read` | 0 | none. The only command with a reply |
 | `heartbeat` | 0 | none |
+| `wake` | 0 | none (the Mac is awake: fan commands count again) |
 | `setFanSpeed` | fan 0–7 | percent 0–100 |
 | `setFanMode` | fan 0–7 | 0 automatic, 1 forced |
 | `setForcedMode` | fan count 1–8 | 0 or 1 |
@@ -103,7 +106,7 @@ Every polling interval (2, 5 or 10 seconds) `FanController.poll()` asks the help
 
 1. `PowerMonitor.sample` reads power.
 2. Takes the sensors and fans just received and carries each sensor's history forward.
-3. Re-asserts forced mode when needed: once after start, wake or a new helper connection, and every fifth tick while "Aggressively re-assert manual control" is on.
+3. Re-asserts forced mode when needed: once after start, wake or a new helper connection, again while a fan does not report forced mode (every 3.5 seconds at most, up to 15 times), and every fifth tick while "Aggressively re-assert manual control" is on.
 4. Resolves the driving temperature, smooths it (EMA, default α 0.3), interpolates the active profile's curve, applies the minimum fan speed, and writes a new speed only when it differs from the last written one by more than the deadband (default 3%).
 5. Evaluates alerts.
 
@@ -116,6 +119,8 @@ Manual override from the Fans view replaces the curve's output for that fan. Qui
 `SMCService` writes the `Ftst` key to unlock manual mode, sets each fan's mode key (`F<n>Md`) to forced and writes target speeds (`F<n>Tg`). **Settings → Chip Detection → Fan control** shows Working only while a fan actually reports forced mode.
 
 Fan control is verified on an M3 Pro MacBook Pro (macOS 27). It is not verified on other chips.
+
+After the fans were on automatic, the SMC of an M3 Pro refuses `F<n>Md` writes for a while after the `Ftst` unlock: about 5 seconds when the fans were turning, about 14 when they had stopped (measured). The helper waits 1.5 seconds per attempt. A command that was sent is therefore no proof of control. `FanController` looks at the mode the fans report and tries again.
 
 ### The driving temperature
 

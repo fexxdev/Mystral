@@ -160,7 +160,7 @@ flowchart LR
 
 - Writing fan speeds to the SMC needs root, so a small helper runs as a **launchd daemon** at `/Library/PrivilegedHelperTools/com.fexxdev.Mystral.helper`. It reads sensors and fans when the app asks and applies the fan commands the app sends.
 - App and helper talk over a local socket that only your user can open. Each side checks who is at the other end, and the helper validates every command (fan index, percentage and mode ranges) before acting on it. Nothing they exchange is written to disk.
-- If the app quits or crashes, the helper hands the fans back to macOS at once; if it hangs, after 8 seconds.
+- If the app quits or crashes, the helper hands the fans back to macOS at once; if it hangs, within 10 seconds.
 - On every polling tick the app reads temperatures, smooths them, interpolates the active curve and sends new target speeds when the change is larger than the deadband.
 - Before the Mac sleeps, the helper hands the fans back to macOS automatic mode. After wake, the app re-applies your curve.
 

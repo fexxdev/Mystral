@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var helperLaunchFailures = 0
     private static let maxHelperLaunchAttempts = 3
     private var helperGaveUpAt: Date?
+    /// An install waits for the password, and the controller asks for one again meanwhile.
+    private var isInstallingHelper = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logger.info("applicationDidFinishLaunching — start")
@@ -115,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Ensures the privileged SMC helper is installed as a root-owned launchd daemon.
     /// The first install and each helper build update require administrator approval.
     private func ensureHelperInstalled() {
-        guard smcProxy != nil, let execPath = Bundle.main.executablePath else { return }
+        guard !isInstallingHelper, smcProxy != nil, let execPath = Bundle.main.executablePath else { return }
 
         if HelperDaemon.isInstalled(forExecutable: execPath, helperVersion: SMCHelperMode.helperRevision) {
             helperLaunchFailures = 0
@@ -136,12 +138,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        isInstallingHelper = true
         Task.detached {
             let ok = HelperDaemon.install(
                 executablePath: execPath,
                 helperVersion: SMCHelperMode.helperRevision
             )
             await MainActor.run {
+                self.isInstallingHelper = false
                 if ok {
                     self.helperLaunchFailures = 0
                     SMCIPC.removeLegacyDirectory()

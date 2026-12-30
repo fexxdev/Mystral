@@ -46,39 +46,20 @@ final class SMCServiceTests: XCTestCase {
         XCTAssertEqual(svc.lastSetPercentage, 75.0)
     }
 
-    // Issue #2: on system sleep the helper must hand fan control back to macOS
-    // auto mode so the firmware idles the fans (no whining during sleep).
-    func testRestoreAutoModeReleasesForcedControl() {
+    /// Every index a command can name, without asking the SMC how many fans there are: the
+    /// fans must also be released when the SMC cannot be read.
+    func testRestoreAutoModeReleasesEveryFan() {
         let svc = MockSMCService()
+        svc.fans = []
         SMCHelperMode.restoreAutoMode(smc: svc)
         XCTAssertEqual(svc.lastForcedModeForced, false)
-        XCTAssertEqual(svc.lastForcedModeFanCount, 2) // mock reports 2 fans
+        XCTAssertEqual(svc.lastForcedModeFanCount, SMCHelperMode.maxFans)
     }
 
-    // Issue #2: the exact routing the IOKit sleep/wake callback runs, driven with the
-    // real IOKit ABI message numbers from <IOKit/IOMessage.h>. handlePowerMessage
-    // returns whether the message must be acked via IOAllowPowerChange.
-
-    func testSystemWillSleepHandsFansBackToAuto() {
-        let svc = MockSMCService()
-        let needsAck = SMCHelperMode.handlePowerMessage(0xE000_0280, smc: svc) // kIOMessageSystemWillSleep
-        XCTAssertEqual(svc.lastForcedModeForced, false)
-        XCTAssertEqual(svc.lastForcedModeFanCount, 2)
-        XCTAssertTrue(needsAck) // must ack or the system stalls ~30s before sleeping
-    }
-
-    func testCanSystemSleepIsAckedWithoutTouchingFans() {
-        let svc = MockSMCService()
-        let needsAck = SMCHelperMode.handlePowerMessage(0xE000_0270, smc: svc) // kIOMessageCanSystemSleep
-        XCTAssertNil(svc.lastForcedModeForced) // fans left untouched
-        XCTAssertTrue(needsAck)
-    }
-
-    func testPoweredOnLeavesFansToTheAppAndNeedsNoAck() {
-        let svc = MockSMCService()
-        let needsAck = SMCHelperMode.handlePowerMessage(0xE000_0300, smc: svc) // kIOMessageSystemHasPoweredOn
-        XCTAssertNil(svc.lastForcedModeForced) // app's handleWake re-applies the curve
-        XCTAssertFalse(needsAck)
+    func testRPMSurvivesValuesThatAreNotNumbers() {
+        XCTAssertEqual(SMCService.rpm(2317.4), 2317)
+        for value in [Double.nan, .infinity, -.infinity, -5] { XCTAssertEqual(SMCService.rpm(value), 0) }
+        XCTAssertEqual(SMCService.rpm(1e30), 100_000)
     }
 
     func testHelperPlistNamesNoLogFileAndNoUserDirectory() {

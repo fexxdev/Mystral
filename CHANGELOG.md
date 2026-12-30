@@ -10,14 +10,19 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ### Fixed
 - **Mystral no longer writes to disk while it runs.** The app and its helper exchanged small files every 2 seconds. Each one costs a whole 16 KB page, so the app alone wrote about 2.6 GB per day (macOS filed a disk-writes report after 20 hours), and the helper rewrote its readings all day even with the app closed. They now talk over a local socket, in memory. Measured on an M3 Pro (macOS 27): from 1.5 MB in 50 seconds to 0 bytes, with the window open or closed.
+- **The fans follow the curve sooner after launch, wake or a helper restart.** After the fans were on automatic, an M3 Pro refuses manual control for 5 to 14 seconds, and Mystral did not notice: only the periodic re-assert tried again, every 10 seconds at the 2-second polling interval and less often at 5 or 10 seconds. With **Aggressively re-assert manual control** off, nothing tried again. Mystral now checks the mode the fans report and tries again about every 4 seconds, for about a minute.
+- If the SMC stops answering, the helper gives the fans back to macOS. Before, it sent empty readings and the fans stayed at their last speed.
+- Between the sleep notification and the actual sleep, the app could take the fans again. The helper now ignores fan commands until the Mac is awake.
+- Mystral asks for the administrator password once at a time. If the prompt stayed open for more than a minute, it could ask again on top of it.
+- While the helper cannot be reached, the log gets one error per outage instead of one every 2 seconds.
 
 ### Changed
 - **The helper reads the sensors only when the app asks.** At a polling interval of 5 or 10 seconds it no longer reads every 2 seconds, and with the app closed it does nothing. It also skips SMC keys that hold no temperature.
-- **The fans go back to macOS as soon as the app quits or crashes**, instead of up to 10 seconds later. If the app hangs it still takes 8 seconds.
+- **The fans go back to macOS as soon as the app quits or crashes**, instead of up to 10 seconds later. If the app hangs it takes 8 to 10 seconds, as before.
 - The files in `~/Library/Application Support/Mystral/ipc` are deleted once the new helper runs. Profiles and settings stay as they are.
 
 ### What was verified
-- **M3 Pro (macOS 27):** upgrade from 1.1.10, fan control, disk writes of the app, and the fans going back to macOS with the app stopped and killed. The helper runs as root, so its writes were measured in a test that runs the same code, not on the installed process. Sleep and wake use unchanged code and were not tested again.
+- **M3 Pro (macOS 27):** upgrade from 1.1.10, fan control, disk writes of the app, and the fans going back to macOS with the app stopped and killed. The helper runs as root, so its writes were measured in a test that runs the same code, not on the installed process. Sleep and wake: the fans went back to macOS before the sleep, stayed there through several background wakes, and followed the curve again 10 seconds after the lid was opened.
 - No other Mac was tested. The change does not depend on the chip.
 
 ## [1.1.10] — 2026-12-26

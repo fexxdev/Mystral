@@ -97,7 +97,7 @@ final class FanController {
         // up while the Mac stayed awake leaves the IOReport baseline valid.
         if systemSlept { powerMonitor.resetBaseline() }
         if let proxy = smcService as? SMCProxyService {
-            proxy.notifyWake()
+            proxy.notifyWake(systemSlept: systemSlept)
         } else if let direct = smcService as? SMCService {
             direct.notifyWake()
         }
@@ -228,7 +228,10 @@ final class FanController {
         } catch {
             consecutiveHelperFailures += 1
             isHelperResponsive = false
-            logger.error("SMC read failed (\(self.consecutiveHelperFailures, privacy: .public) consecutive): \(error.localizedDescription, privacy: .public)")
+            // Errors are stored on disk, so one per outage and not one per tick.
+            if consecutiveHelperFailures == 1 {
+                logger.error("SMC read failed: \(error.localizedDescription, privacy: .public)")
+            }
             attemptHelperRestart()
         }
     }
@@ -252,20 +255,35 @@ final class FanController {
 
     private var forcedModeSet = false
 
+    /// Sending the command does not mean it worked. After the fans were on automatic, an M3
+    /// Pro refuses it for 5 to 14 seconds, longest when they had stopped (measured). So the
+    /// fans' own mode decides whether to try again, for about a minute: a Mac that never
+    /// accepts forced mode must not be asked forever.
+    var forceRetryInterval: TimeInterval = 3.5
+    static let maxForceRetries = 15
+    private var forceRetriesLeft = FanController.maxForceRetries
+    private var lastForceUptime: TimeInterval = 0
+
     private func applyActiveProfile() {
         lastCurveInput = nil
         lastDrivingReading = nil
         guard let profile = profileManager.activeProfile else { return }
         guard !fans.isEmpty else { return }
 
-        let reassertNeeded: Bool
+        let now = ProcessInfo.processInfo.systemUptime
+        let areForced = fans.allSatisfy { $0.mode == .forced }
+        if areForced || !forcedModeSet { forceRetriesLeft = Self.maxForceRetries }
+        var reassertNeeded = !forcedModeSet
         if aggressiveOverrideEnabled {
             ticksSinceForcedReassert += 1
-            reassertNeeded = !forcedModeSet || ticksSinceForcedReassert >= 5
-        } else {
-            reassertNeeded = !forcedModeSet
+            if ticksSinceForcedReassert >= 5 { reassertNeeded = true }
+        }
+        if !reassertNeeded, !areForced, forceRetriesLeft > 0, now - lastForceUptime >= forceRetryInterval {
+            forceRetriesLeft -= 1
+            reassertNeeded = true
         }
         if reassertNeeded {
+            lastForceUptime = now
             do {
                 try smcService.setForcedMode(fanCount: fans.count, forced: true)
                 forcedModeSet = true
@@ -299,6 +317,8 @@ final class FanController {
             do {
                 try smcService.setFanSpeed(index: fan.id, percentage: percentage)
                 lastWrittenPct[fan.id] = percentage
+            } catch SMCIPC.IPCError.notConnected {
+                // Reported once, by tick(), when it lasts. Warnings are stored on disk too.
             } catch {
                 logger.warning("Fan \(fan.id, privacy: .public) write failed: \(error.localizedDescription, privacy: .public)")
             }

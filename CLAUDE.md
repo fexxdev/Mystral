@@ -46,7 +46,7 @@ This project has shipped wrong facts copied from code or other tools: a firmware
 
 ## Disk
 
-Mystral runs all day, so anything done per tick is done 43,000 times a day. Nothing on the polling path may write or read a file, in the app or in the helper, and the helper reads the SMC only when the app asks. macOS files a report at 2.1 GB of writes in 24 hours, and counts at least one 16 KB page for a file of 60 bytes. Both processes run the same executable, so such a report can show the helper's path for the app: check the PID. `testPollingWritesNothingToDisk` guards the socket; for the whole app compare `ri_logical_writes` from `proc_pid_rusage` over a minute.
+Mystral runs all day, so anything done per tick is done 43,000 times a day. Nothing on the polling path may write or read a file, in the app or in the helper, and the helper reads the SMC only when the app asks. The unified log is on disk too: do not log an error per tick. macOS files a report at 2.1 GB of writes in 24 hours, and counts at least one 16 KB page for a file of 60 bytes. Both processes run the same executable, so such a report can show the helper's path for the app: check the PID. `testPollingWritesNothingToDisk` guards the socket; for the whole app compare `ri_logical_writes` from `proc_pid_rusage` over a minute.
 
 ## Power
 
@@ -74,7 +74,7 @@ open -a /Applications/Mystral.app
 
 - While Mystral is quit the fans are on macOS automatic control. If the install is cancelled, reopen the app right away.
 - The helper is reinstalled only when `CFBundleVersion` changes. To test helper-side changes (anything in `SMCService`, `SMCKit`, `SMCHelperMode`, `SMCHelperServer`, `SMCIPC`) locally, set the built app's `CFBundleVersion` to a value such as `28.2` with PlistBuddy before signing. Never use the next release's integer, and never commit that change.
-- After installing, ask the helper for its readings: each fan's `mode` returns to `1` (forced) within about 10 s.
+- After installing, ask the helper for its readings: each fan's `mode` returns to `1` (forced) within about 15 s. The first one to three attempts after automatic control fail on the M3 Pro (`setForcedMode … SMC write error: 130` in the log); a retry succeeds.
 
   ```bash
   python3 -c 'import socket,struct,json;s=socket.socket(socket.AF_UNIX);s.connect("/var/run/com.fexxdev.Mystral.helper.sock");m=b"{\"action\":\"read\",\"index\":0}";s.sendall(struct.pack(">I",len(m))+m);f=s.makefile("rb");print(json.loads(f.read(struct.unpack(">I",f.read(4))[0]))["fans"])'

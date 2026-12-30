@@ -12,7 +12,7 @@ enum SMCHelperMode {
     /// State the C system-power callback needs (it can't capture context). Set once in
     /// run(); read only from the callback, which runs on the helper's serial queue.
     nonisolated(unsafe) fileprivate static var rootPowerPort: io_connect_t = 0
-    nonisolated(unsafe) fileprivate static var powerSMC: SMCServiceProtocol?
+    nonisolated(unsafe) fileprivate static var powerServer: SMCHelperServer?
 
     static var appVersion: String {
         ProcessInfo.processInfo.environment[helperVersionEnvironmentKey]
@@ -59,17 +59,17 @@ enum SMCHelperMode {
 
         var isValid: Bool {
             switch action {
-            case "read", "heartbeat":
+            case "read", "heartbeat", "wake":
                 return index == 0 && value == nil
             case "setFanSpeed":
                 guard let value else { return false }
-                return index >= 0 && index < 8 && value.isFinite && (0...100).contains(value)
+                return index >= 0 && index < maxFans && value.isFinite && (0...100).contains(value)
             case "setFanMode":
                 guard let value else { return false }
-                return index >= 0 && index < 8 && value.isFinite && (value == 0 || value == 1)
+                return index >= 0 && index < maxFans && value.isFinite && (value == 0 || value == 1)
             case "setForcedMode":
                 guard let value else { return false }
-                return index >= 1 && index <= 8 && value.isFinite && (value == 0 || value == 1)
+                return index >= 1 && index <= maxFans && value.isFinite && (value == 0 || value == 1)
             case "restart":
                 return index == 0 && value == nil
             default:
@@ -81,6 +81,8 @@ enum SMCHelperMode {
     /// Without a message from the app for this long, the helper drops the connection and
     /// hands the fans back to macOS: a hung app must not leave them at a stale speed.
     static let heartbeatTimeout: TimeInterval = 8
+    /// Fan indices a command may name: 0 to 7.
+    static let maxFans = 8
     /// How often the helper checks for that, while an app is connected.
     static let watchdogInterval: TimeInterval = 2
 
@@ -128,7 +130,7 @@ enum SMCHelperMode {
         }
         sigSource.resume()
 
-        registerForSleepNotifications(smc: smc, queue: queue)
+        registerForSleepNotifications(server: server, queue: queue)
         do {
             try server.start()
         } catch {
@@ -144,8 +146,8 @@ enum SMCHelperMode {
     /// Registers the helper for system-power notifications so it restores auto fan mode
     /// just before the Mac sleeps (issue #2). Delivery is bound to the helper's serial
     /// `queue`, so the callback never races the server's SMC access.
-    private static func registerForSleepNotifications(smc: SMCServiceProtocol, queue: DispatchQueue) {
-        powerSMC = smc
+    private static func registerForSleepNotifications(server: SMCHelperServer, queue: DispatchQueue) {
+        powerServer = server
         var notifyPort: IONotificationPortRef?
         var notifier: io_object_t = 0
         let port = IORegisterForSystemPower(nil, &notifyPort, mystralSleepWakeCallback, &notifier)
@@ -159,55 +161,57 @@ enum SMCHelperMode {
     }
 
     /// Hand fan control back to macOS auto mode (releases the forced setpoint the SMC
-    /// otherwise holds). Used both on SIGTERM and when the system is about to sleep so
-    /// the firmware idles the fans instead of whining at the last forced RPM (issue #2).
-    @discardableResult
-    static func restoreAutoMode(smc: SMCServiceProtocol) -> Bool {
+    /// otherwise holds), so the firmware idles the fans instead of keeping them at the last
+    /// forced RPM (issue #2). Goes through every index a command may name instead of asking
+    /// the SMC how many fans there are: it must also work when the SMC cannot be read.
+    static func restoreAutoMode(smc: SMCServiceProtocol) {
         do {
-            let count = try smc.getAllFans().count
-            try smc.setForcedMode(fanCount: max(1, count), forced: false)
-            return true
+            try smc.setForcedMode(fanCount: maxFans, forced: false)
         } catch {
             logger.error("SMCHelper — failed to restore automatic fan control: \(error.localizedDescription)")
-            return false
         }
     }
 
-    /// Routes a system-power message to its fan action: on "will sleep" it hands fans
-    /// back to macOS auto so the firmware idles them (issue #2); other messages leave
-    /// fans alone (wake re-apply is the app's `handleWake`). Returns whether the message
-    /// is a sleep query/notification the caller must acknowledge with `IOAllowPowerChange`
-    /// — failing to ack stalls sleep ~30s. IOKit-free so it's unit-testable.
+    /// Routes a system-power message: before sleep the fans go back to macOS (issue #2),
+    /// after wake, or when the sleep was called off, the app may take them again. Returns
+    /// whether the message is a sleep query/notification the caller must acknowledge with
+    /// `IOAllowPowerChange` — failing to ack stalls sleep ~30s. IOKit-free so it's
+    /// unit-testable.
     @discardableResult
-    static func handlePowerMessage(_ messageType: UInt32, smc: SMCServiceProtocol?) -> Bool {
+    static func handlePowerMessage(_ messageType: UInt32, server: SMCHelperServer?) -> Bool {
         switch messageType {
         case kMystralMsgSystemWillSleep:
             logger.info("SMCHelper — system will sleep, restoring auto fan mode")
-            if let smc { restoreAutoMode(smc: smc) }
+            server?.systemWillSleep()
             return true
         case kMystralMsgCanSystemSleep:
             return true // never veto idle sleep; ack only
+        case kMystralMsgSystemWillNotSleep, kMystralMsgSystemHasPoweredOn:
+            server?.systemDidWake()
+            return false
         default:
-            return false // e.g. kIOMessageSystemHasPoweredOn — app's handleWake re-applies
+            return false
         }
     }
 }
 
 // IOKit's kIOMessage* power constants are nested function-like C macros
 // (`iokit_common_msg(x)` = `(UInt32)(sys_iokit | x)`, with `sys_iokit = 0x38 << 26`)
-// that Swift's importer can't translate, so reconstruct the two we handle.
+// that Swift's importer can't translate, so reconstruct the ones we handle.
 // See <IOKit/IOMessage.h>.
 private let kMystralMsgCanSystemSleep: UInt32 = (0x38 << 26) | 0x270  // 0xE0000270
 private let kMystralMsgSystemWillSleep: UInt32 = (0x38 << 26) | 0x280 // 0xE0000280
+private let kMystralMsgSystemWillNotSleep: UInt32 = (0x38 << 26) | 0x290 // 0xE0000290
+private let kMystralMsgSystemHasPoweredOn: UInt32 = (0x38 << 26) | 0x300 // 0xE0000300
 
 /// C-compatible (`@convention(c)`) system-power callback — captures nothing, so it reads
-/// the SMC handle and root port from `SMCHelperMode`'s static storage and delegates the
+/// the server and root port from `SMCHelperMode`'s static storage and delegates the
 /// (unit-tested) routing to `handlePowerMessage`. Its only job here is the IOKit ack.
 private func mystralSleepWakeCallback(_ refcon: UnsafeMutableRawPointer?,
                                       _ service: io_service_t,
                                       _ messageType: UInt32,
                                       _ messageArgument: UnsafeMutableRawPointer?) {
-    if SMCHelperMode.handlePowerMessage(messageType, smc: SMCHelperMode.powerSMC) {
+    if SMCHelperMode.handlePowerMessage(messageType, server: SMCHelperMode.powerServer) {
         IOAllowPowerChange(SMCHelperMode.rootPowerPort, Int(bitPattern: messageArgument))
     }
 }

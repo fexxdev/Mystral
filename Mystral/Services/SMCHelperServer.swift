@@ -15,7 +15,10 @@ final class SMCHelperServer: @unchecked Sendable {
         let fd: Int32
         let source: DispatchSourceRead
         var buffer = Data()
-        var lastMessage = Date()
+        /// Uptime rather than the clock: it cannot be set, and it stands still during sleep.
+        var lastMessage = ProcessInfo.processInfo.systemUptime
+        /// True while the fans may be forced because this app asked for it.
+        var isControllingFans = false
 
         init(fd: Int32, source: DispatchSourceRead) {
             self.fd = fd
@@ -38,8 +41,9 @@ final class SMCHelperServer: @unchecked Sendable {
     private var listener: DispatchSourceRead?
     private var clients: [Int32: Client] = [:]
     private var watchdog: DispatchSourceTimer?
-    /// True while the fans may be under our control because an app asked for it.
-    private var isControllingFans = false
+    /// From just before the Mac sleeps until it is awake: fan commands are ignored, or the
+    /// app's next tick would force the fans again before the Mac is asleep.
+    private var isSuspended = false
     private var readFailures = 0
 
     init(smc: SMCServiceProtocol, path: String = SMCIPC.socketPath, allowedUID: uid_t, queue: DispatchQueue,
@@ -61,7 +65,7 @@ final class SMCHelperServer: @unchecked Sendable {
             let bindError = errno
             umask(previousMask)
             guard bound == 0 else { throw SMCIPC.IPCError.system("bind", bindError) }
-            guard chown(path, allowedUID, gid_t.max) == 0 else { throw SMCIPC.IPCError.system("chown", errno) }
+            guard geteuid() != 0 || chown(path, allowedUID, gid_t.max) == 0 else { throw SMCIPC.IPCError.system("chown", errno) }
             guard listen(fd, 8) == 0 else { throw SMCIPC.IPCError.system("listen", errno) }
         } catch {
             close(fd)
@@ -113,32 +117,40 @@ final class SMCHelperServer: @unchecked Sendable {
     private func receive(from fd: Int32) {
         guard let client = clients[fd] else { return }
         do {
-            let isOpen = try SMCIPC.receiveAvailable(from: fd, into: &client.buffer)
-            while let message = try SMCIPC.nextMessage(in: &client.buffer, limit: SMCIPC.maxCommandBytes) {
-                client.lastMessage = Date()
-                try handle(message, from: client)
+            var message = try SMCIPC.nextMessage(in: &client.buffer, limit: SMCIPC.maxCommandBytes)
+            if message == nil {
+                guard try SMCIPC.receiveAvailable(from: fd, into: &client.buffer) else {
+                    drop(client, reason: "app disconnected")
+                    return
+                }
+                message = try SMCIPC.nextMessage(in: &client.buffer, limit: SMCIPC.maxCommandBytes)
             }
-            if !isOpen { drop(client, reason: "app disconnected") }
+            guard let message else { return }
+            client.lastMessage = ProcessInfo.processInfo.systemUptime
+            try handle(message, from: client)
+            // One message per turn: a client that sends many must not hold up the others,
+            // the watchdog or the sleep notification.
+            if !client.buffer.isEmpty { queue.async { [weak self] in self?.receive(from: fd) } }
         } catch {
             drop(client, reason: error.localizedDescription)
         }
     }
 
     /// Without the app nobody updates the fan speed, so the fans go back to macOS as soon
-    /// as the last connection is gone, whether the app quit, crashed or hung. An app that is
+    /// as the connection that controls them is gone, whether the app quit, crashed or hung. An app that is
     /// still there reconnects, and takes control again because the connection is new.
     private func drop(_ client: Client, reason: String) {
         guard clients.removeValue(forKey: client.fd) != nil else { return }
         shutdown(client.fd, SHUT_RDWR) // the app must notice now; the cancel handler closes later
         client.source.cancel()
         logger.info("SMCHelper — connection closed: \(reason, privacy: .public)")
-        guard clients.isEmpty else { return }
-        watchdog?.cancel()
-        watchdog = nil
-        if isControllingFans {
-            logger.info("SMCHelper — no app connected; restoring automatic fan control")
+        if clients.isEmpty {
+            watchdog?.cancel()
+            watchdog = nil
+        }
+        if client.isControllingFans, !clients.values.contains(where: \.isControllingFans) {
+            logger.info("SMCHelper — no app controls the fans; restoring automatic fan control")
             SMCHelperMode.restoreAutoMode(smc: smc)
-            isControllingFans = false
         }
     }
 
@@ -150,13 +162,31 @@ final class SMCHelperServer: @unchecked Sendable {
         timer.schedule(deadline: .now() + period, repeating: period, leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let now = Date()
-            for client in self.clients.values where now.timeIntervalSince(client.lastMessage) >= self.heartbeatTimeout {
+            let now = ProcessInfo.processInfo.systemUptime
+            for client in self.clients.values where now - client.lastMessage >= self.heartbeatTimeout {
                 self.drop(client, reason: "no message from the app for \(Int(self.heartbeatTimeout)) s")
             }
         }
         watchdog = timer
         timer.resume()
+    }
+
+    // MARK: - Sleep
+
+    /// Call on `queue`, before the sleep is acknowledged.
+    func systemWillSleep() {
+        isSuspended = true
+        clients.values.forEach { $0.isControllingFans = false }
+        SMCHelperMode.restoreAutoMode(smc: smc)
+    }
+
+    /// Ends every connection, so that the app sees a new one and takes the fans again.
+    /// Called for the power notification and for the app's `wake` command, whichever is first.
+    func systemDidWake() {
+        guard isSuspended else { return }
+        logger.info("SMCHelper — the Mac is awake, accepting fan commands again")
+        isSuspended = false
+        for client in clients.values { drop(client, reason: "the Mac woke up") }
     }
 
     // MARK: - Commands
@@ -165,24 +195,28 @@ final class SMCHelperServer: @unchecked Sendable {
         guard let command = try? JSONDecoder().decode(SMCHelperMode.Command.self, from: message), command.isValid else {
             throw SMCIPC.IPCError.invalidMessage
         }
+        if isSuspended, command.action.hasPrefix("set") { return }
         do {
             // isValid already bounds index and value for every action.
             switch command.action {
             case "read":
-                try SMCIPC.send(SMCIPC.frame(readSMC()), to: client.fd, timeout: 1)
+                // The buffer holds many replies. A client that lets it fill up is dropped.
+                try SMCIPC.send(SMCIPC.frame(readSMC()), to: client.fd, timeout: 0)
                 // A curve must not run on readings we do not have.
                 if readFailures >= Self.maxReadFailures { throw SMCError.readError(kIOReturnNotResponding) }
             case "setFanSpeed":
-                isControllingFans = true
+                client.isControllingFans = true
                 try smc.setFanSpeed(index: command.index, percentage: command.value ?? 0)
             case "setFanMode":
-                isControllingFans = true
+                client.isControllingFans = true
                 try smc.setFanMode(index: command.index, mode: FanMode(rawValue: Int(command.value ?? 0)) ?? .auto)
             case "setForcedMode":
                 let forced = (command.value ?? 0) > 0
-                isControllingFans = forced
+                client.isControllingFans = forced
                 try smc.setForcedMode(fanCount: command.index, forced: forced)
                 logger.debug("SMCHelper — forced mode \(forced, privacy: .public) for \(command.index, privacy: .public) fans")
+            case "wake":
+                systemDidWake()
             case "restart":
                 logger.info("SMCHelper — restart command received, exiting for launchd relaunch")
                 onRestart()

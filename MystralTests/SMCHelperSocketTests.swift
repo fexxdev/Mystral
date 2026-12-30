@@ -7,19 +7,28 @@ final class SMCHelperSocketTests: XCTestCase {
         private let lock = NSLock()
         private var log: [String] = []
         private var failing = false
+        private var mode = FanMode.auto
+        private var readDelay: TimeInterval = 0
         private let base = MockSMCService()
 
         var calls: [String] { lock.withLock { log } }
         func setFailing(_ value: Bool) { lock.withLock { failing = value } }
+        func setMode(_ value: FanMode) { lock.withLock { mode = value } }
+        func setReadDelay(_ value: TimeInterval) { lock.withLock { readDelay = value } }
+        func count(_ call: String) -> Int { calls.filter { $0 == call }.count }
         private func record(_ call: String) { lock.withLock { log.append(call) } }
 
         func getAllSensors() throws -> [Sensor] {
             record("read")
+            Thread.sleep(forTimeInterval: lock.withLock { readDelay })
             if lock.withLock({ failing }) { throw SMCError.keyNotFound("TEST") }
             return base.sensors
         }
         func readTemperature(key: String) throws -> Double { 0 }
-        func getAllFans() throws -> [Fan] { base.fans }
+        func getAllFans() throws -> [Fan] {
+            let mode = lock.withLock { self.mode }
+            return base.fans.map { var fan = $0; fan.mode = mode; return fan }
+        }
         func readFanSpeed(index: Int) throws -> Int { 0 }
         func setFanSpeed(index: Int, percentage: Double) throws { record("speed \(index) \(Int(percentage))") }
         func setFanMode(index: Int, mode: FanMode) throws { record("mode \(index) \(mode.rawValue)") }
@@ -58,7 +67,8 @@ final class SMCHelperSocketTests: XCTestCase {
         SMCHelperConnection(path: path, helperUID: helperUID)
     }
 
-    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
+    private func waitUntil(_ what: String, isolation: isolated (any Actor)? = #isolation,
+                           _ condition: () -> Bool) async {
         for _ in 0..<300 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(condition(), what)
     }
@@ -190,6 +200,150 @@ final class SMCHelperSocketTests: XCTestCase {
         XCTAssertEqual(recovered.sensors.count, 2)
     }
 
+    /// One client that sends a lot must not keep the others, or the watchdog, waiting.
+    func testAFloodOfRequestsDoesNotHoldUpAnotherApp() async throws {
+        smc.setReadDelay(0.01)
+        try startServer()
+        let app = makeConnection()
+        _ = try await app.read()
+        let flooder = try SMCIPC.makeSocket()
+        defer { close(flooder) }
+        XCTAssertEqual(try SMCIPC.withAddress(path) { connect(flooder, $0, $1) }, 0)
+        let request = SMCIPC.frame(Data(#"{"action":"read","index":0}"#.utf8))
+        try SMCIPC.send((0..<300).reduce(into: Data()) { data, _ in data.append(request) }, to: flooder, timeout: 1)
+        await waitUntil("flood started") { self.smc.calls.count > 3 }
+        let start = Date()
+        _ = try await app.read()
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1, "300 requests of 10 ms each were waiting")
+    }
+
+    func testConnectionsAreLimited() async throws {
+        try startServer()
+        var kept: [SMCHelperConnection] = []
+        for _ in 0..<SMCHelperServer.maxClients {
+            kept.append(makeConnection())
+            _ = try await kept.last?.read()
+        }
+        do {
+            _ = try await makeConnection().read()
+            XCTFail("one connection too many")
+        } catch {}
+        _ = try await kept[0].read()
+    }
+
+    // MARK: - Sleep (issue #2)
+
+    // Driven with the real IOKit message numbers from <IOKit/IOMessage.h>, as the power
+    // callback does it. The result says whether the message must be acknowledged; without
+    // that the Mac waits about 30 s before it sleeps.
+
+    private func sendPowerMessage(_ message: UInt32) -> Bool {
+        queue.sync { SMCHelperMode.handlePowerMessage(message, server: server) }
+    }
+
+    func testFansStayWithMacOSFromJustBeforeSleepUntilWake() async throws {
+        try startServer()
+        let connection = makeConnection()
+        _ = try await connection.read()
+        try connection.send(.init(action: "setForcedMode", index: 2, value: 1))
+        await waitUntil("forced") { self.smc.calls.last == "forced true" }
+
+        XCTAssertTrue(sendPowerMessage(0xE000_0280)) // kIOMessageSystemWillSleep
+        XCTAssertEqual(smc.calls.last, "forced false")
+        try connection.send(.init(action: "setForcedMode", index: 2, value: 1))
+        try connection.send(.init(action: "setFanSpeed", index: 0, value: 50))
+        _ = try await connection.read() // a tick between the notification and the sleep
+        XCTAssertEqual(smc.calls.suffix(2), ["forced false", "read"])
+
+        XCTAssertFalse(sendPowerMessage(0xE000_0300)) // kIOMessageSystemHasPoweredOn
+        _ = try await connection.read()
+        XCTAssertEqual(connection.connectionCount, 2, "the app must see that it lost the fans")
+        try connection.send(.init(action: "setFanSpeed", index: 0, value: 50))
+        await waitUntil("commands work again") { self.smc.calls.last == "speed 0 50" }
+    }
+
+    func testTheAppCanEndTheSleepStateButANewConnectionDoesNot() async throws {
+        try startServer()
+        let connection = makeConnection()
+        _ = try await connection.read()
+        XCTAssertTrue(sendPowerMessage(0xE000_0280))
+        let other = makeConnection()
+        _ = try await other.read()
+        try other.send(.init(action: "setFanSpeed", index: 0, value: 20))
+        _ = try await other.read()
+        XCTAssertEqual(smc.count("speed 0 20"), 0, "the Mac is still about to sleep")
+
+        connection.connectAndSend(.init(action: "wake", index: 0, value: nil))
+        await waitUntil("connection renewed") { (try? connection.send(.init(action: "heartbeat", index: 0, value: nil))) == nil }
+        _ = try await connection.read()
+        XCTAssertEqual(connection.connectionCount, 2)
+        try connection.send(.init(action: "setFanSpeed", index: 0, value: 50))
+        await waitUntil("commands work again") { self.smc.calls.last == "speed 0 50" }
+    }
+
+    func testCanSystemSleepIsAcknowledgedWithoutTouchingTheFans() throws {
+        try startServer()
+        XCTAssertTrue(sendPowerMessage(0xE000_0270)) // kIOMessageCanSystemSleep
+        XCTAssertEqual(smc.calls, [])
+    }
+
+    // MARK: - The controller on top
+
+    @MainActor
+    private func makeController() -> FanController {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MystralSocket-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let controller = FanController(smcService: SMCProxyService(connection: makeConnection()),
+                                       profileManager: ProfileManager(storageDirectory: directory))
+        controller.pollingInterval = 0.05
+        controller.aggressiveOverrideEnabled = false
+        controller.forceRetryInterval = 0.15
+        return controller
+    }
+
+    @MainActor
+    func testControllerTakesTheFansAgainAfterAHelperRestart() async throws {
+        smc.setMode(.forced)
+        try startServer()
+        let controller = makeController()
+        controller.start()
+        defer { controller.stop() }
+        await waitUntil("in control") { self.smc.count("forced true") == 1 && self.smc.calls.last == "read" }
+        stopServer()
+        let speeds = smc.calls.filter { $0.hasPrefix("speed 0") }.count
+        try startServer()
+        await waitUntil("in control again") { self.smc.count("forced true") == 2 }
+        await waitUntil("speed sent again") { self.smc.calls.filter { $0.hasPrefix("speed 0") }.count > speeds }
+    }
+
+    /// The SMC may refuse the first attempt. "Aggressively re-assert" is off here, so
+    /// nothing else would try again.
+    @MainActor
+    func testControllerRetriesUntilTheFansReportForcedMode() async throws {
+        try startServer()
+        let controller = makeController()
+        controller.start()
+        defer { controller.stop() }
+        await waitUntil("retried") { self.smc.count("forced true") >= 2 }
+        smc.setMode(.forced)
+        try? await Task.sleep(for: .milliseconds(200))
+        let attempts = smc.count("forced true")
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(smc.count("forced true"), attempts, "no more attempts once the fans are forced")
+    }
+
+    @MainActor
+    func testControllerGivesUpOnAMacThatRefusesForcedMode() async throws {
+        try startServer()
+        let controller = makeController()
+        controller.forceRetryInterval = 0.02
+        controller.start()
+        defer { controller.stop() }
+        await waitUntil("all attempts made") { self.smc.count("forced true") > FanController.maxForceRetries }
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(smc.count("forced true"), 1 + FanController.maxForceRetries)
+    }
+
     // MARK: - Reconnecting
 
     func testReadReconnectsAfterTheHelperRestarted() async throws {
@@ -229,6 +383,15 @@ final class SMCHelperSocketTests: XCTestCase {
         do {
             _ = try await makeConnection(helperUID: 0).read()
             XCTFail("the server runs as this user, not as root")
+        } catch {}
+        XCTAssertEqual(smc.calls, [])
+    }
+
+    func testHelperRefusesAnotherUser() async throws {
+        try startServer(allowedUID: getuid() + 1)
+        do {
+            _ = try await makeConnection().read()
+            XCTFail("this user is not the configured one")
         } catch {}
         XCTAssertEqual(smc.calls, [])
     }

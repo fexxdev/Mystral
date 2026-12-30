@@ -103,7 +103,12 @@ final class SMCProxyService: SMCServiceProtocol, @unchecked Sendable {
         }
     }
 
-    func notifyWake() {
+    /// The helper gave the fans back before the sleep and ignores fan commands until it knows
+    /// that the Mac is awake. The system tells it too; this makes sure.
+    func notifyWake(systemSlept: Bool) {
+        if systemSlept {
+            connection.connectAndSend(SMCHelperMode.Command(action: "wake", index: 0, value: nil))
+        }
         wakeGraceDeadline = ProcessInfo.processInfo.systemUptime + 15
         logger.info("Wake notification received — granting 15s grace for helper to resume")
     }

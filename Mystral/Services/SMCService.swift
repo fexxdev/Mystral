@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import os
 
 private let logger = Logger(subsystem: "com.fexxdev.Mystral", category: "SMCService")
@@ -45,10 +46,13 @@ final class SMCService: SMCServiceProtocol, @unchecked Sendable {
 
     func getAllSensors() throws -> [Sensor] {
         let keys = try smc.temperatureKeys()
-        return keys.compactMap { key in
+        let sensors: [Sensor] = keys.compactMap { key in
             guard let temp = try? smc.readTemperature(key: key), SensorRegistry.isPlausibleTemperature(temp) else { return nil }
             return Sensor(id: key, name: SensorRegistry.nameForKey(key), temperature: temp)
         }
+        // Single keys come and go, but no reading at all means the SMC does not answer.
+        guard !sensors.isEmpty else { throw SMCError.readError(kIOReturnNotResponding) }
+        return sensors
     }
 
     func readTemperature(key: String) throws -> Double {
@@ -74,17 +78,24 @@ final class SMCService: SMCServiceProtocol, @unchecked Sendable {
 
     func getAllFans() throws -> [Fan] {
         let count = try getFanCount()
-        return (0..<count).compactMap { i in
+        let fans: [Fan] = (0..<count).compactMap { i in
             let prefix = "F\(i)"
             guard let actual = try? smc.readFloat(key: "\(prefix)Ac"),
                   let meta = try? getFanMetadata(index: i) else { return nil }
             let target = (try? smc.readFloat(key: "\(prefix)Tg")) ?? actual
             let modeRaw = (try? smc.readInteger(key: "\(prefix)Md")) ?? 0
             let name = i == 0 ? "Left Fan" : "Right Fan"
-            return Fan(id: i, name: name, currentRPM: Int(actual), targetRPM: Int(target),
-                       minRPM: Int(meta.minRPM), maxRPM: Int(meta.maxRPM),
+            return Fan(id: i, name: name, currentRPM: Self.rpm(actual), targetRPM: Self.rpm(target),
+                       minRPM: Self.rpm(meta.minRPM), maxRPM: Self.rpm(meta.maxRPM),
                        mode: FanMode(rawValue: modeRaw) ?? .auto)
         }
+        guard count == 0 || !fans.isEmpty else { throw SMCError.readError(kIOReturnNotResponding) }
+        return fans
+    }
+
+    /// `Int(_:)` traps on NaN and infinity, and a float read from the SMC can be either.
+    static func rpm(_ value: Double) -> Int {
+        value.isFinite ? Int(min(max(value, 0), 100_000)) : 0
     }
 
     func readFanSpeed(index: Int) throws -> Int { try smc.readInteger(key: "F\(index)Ac") }
