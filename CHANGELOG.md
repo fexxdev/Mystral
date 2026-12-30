@@ -6,6 +6,20 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [1.1.11] — 2026-12-30
+
+### Fixed
+- **Mystral no longer writes to disk while it runs.** The app and its helper exchanged small files every 2 seconds. Each one costs a whole 16 KB page, so the app alone wrote about 2.6 GB per day (macOS filed a disk-writes report after 20 hours), and the helper rewrote its readings all day even with the app closed. They now talk over a local socket, in memory. Measured on an M3 Pro (macOS 27): from 1.5 MB in 50 seconds to 0 bytes, with the window open or closed.
+
+### Changed
+- **The helper reads the sensors only when the app asks.** At a polling interval of 5 or 10 seconds it no longer reads every 2 seconds, and with the app closed it does nothing. It also skips SMC keys that hold no temperature.
+- **The fans go back to macOS as soon as the app quits or crashes**, instead of up to 10 seconds later. If the app hangs it still takes 8 seconds.
+- The files in `~/Library/Application Support/Mystral/ipc` are deleted once the new helper runs. Profiles and settings stay as they are.
+
+### What was verified
+- **M3 Pro (macOS 27):** upgrade from 1.1.10, fan control, disk writes of the app, and the fans going back to macOS with the app stopped and killed. The helper runs as root, so its writes were measured in a test that runs the same code, not on the installed process. Sleep and wake use unchanged code and were not tested again.
+- No other Mac was tested. The change does not depend on the chip.
+
 ## [1.1.10] — 2026-12-26
 
 ### Fixed
