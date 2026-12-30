@@ -8,9 +8,6 @@ private let logger = Logger(subsystem: "com.fexxdev.Mystral", category: "SMCHelp
 enum SMCHelperMode {
     static let helperVersionEnvironmentKey = "MYSTRAL_HELPER_VERSION"
     static let helperRevisionEnvironmentKey = "MYSTRAL_HELPER_REVISION"
-    static var dataPath: String { SMCIPC.dataPath }
-    static var cmdDir: String { SMCIPC.commandDirectoryPath }
-    static var pidPath: String { SMCIPC.pidPath }
 
     /// State the C system-power callback needs (it can't capture context). Set once in
     /// run(); read only from the callback, which runs on the helper's serial queue.
@@ -32,7 +29,6 @@ enum SMCHelperMode {
     struct SMCData: Codable {
         struct SensorData: Codable {
             let key: String
-            let name: String
             let temperature: Double
         }
         struct FanData: Codable {
@@ -44,9 +40,16 @@ enum SMCHelperMode {
             let maxRPM: Int
             let mode: Int
         }
-        var version: String?
         let sensors: [SensorData]
         let fans: [FanData]
+
+        init(sensors: [Sensor], fans: [Fan]) {
+            self.sensors = sensors.map { SensorData(key: $0.id, temperature: $0.temperature) }
+            self.fans = fans.map {
+                FanData(id: $0.id, name: $0.name, currentRPM: $0.currentRPM, targetRPM: $0.targetRPM,
+                        minRPM: $0.minRPM, maxRPM: $0.maxRPM, mode: $0.mode.rawValue)
+            }
+        }
     }
 
     struct Command: Codable {
@@ -56,7 +59,7 @@ enum SMCHelperMode {
 
         var isValid: Bool {
             switch action {
-            case "heartbeat":
+            case "read", "heartbeat":
                 return index == 0 && value == nil
             case "setFanSpeed":
                 guard let value else { return false }
@@ -75,32 +78,25 @@ enum SMCHelperMode {
         }
     }
 
-    /// How often the helper wakes to apply commands and publish readings.
-    static let tickInterval: TimeInterval = 2
-    /// Without a heartbeat from the app for this long, the helper hands the fans back
-    /// to macOS: a crashed or hung app must not leave them pinned at a stale speed.
+    /// Without a message from the app for this long, the helper drops the connection and
+    /// hands the fans back to macOS: a hung app must not leave them at a stale speed.
     static let heartbeatTimeout: TimeInterval = 8
-
-    static func shouldRestoreForHeartbeat(lastHeartbeat: Date?, now: Date, timeout: TimeInterval) -> Bool {
-        guard let lastHeartbeat else { return false }
-        return now.timeIntervalSince(lastHeartbeat) >= timeout
-    }
+    /// How often the helper checks for that, while an app is connected.
+    static let watchdogInterval: TimeInterval = 2
 
     static func run() -> Never {
-        guard let ipc = SMCIPC.openForHelper() else {
-            logger.error("SMCHelper — refusing unsafe or missing IPC directory")
+        guard let uidString = ProcessInfo.processInfo.environment[SMCIPC.uidEnvironmentKey],
+              let allowedUID = UInt32(uidString) else {
+            logger.error("SMCHelper — no user configured in the launchd plist")
             exit(1)
         }
-
         logger.info("SMCHelper starting — pid=\(getpid(), privacy: .public), version=\(appVersion, privacy: .public)")
-        ipc.writeAtomically(Data("\(getpid())".utf8), named: SMCIPC.pidFileName)
 
-        // Prevent macOS from throttling/coalescing our timer during display sleep
+        // Keeps macOS from delaying our replies during display sleep.
         let activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "SMC helper must update fan data without interruption"
+            reason: "SMC helper must answer the app without interruption"
         )
-        logger.info("SMCHelper — activity assertion acquired")
 
         let smc: SMCService
         do {
@@ -112,86 +108,42 @@ enum SMCHelperMode {
         }
 
         // A helper restart must never inherit the previous forced setpoint.
-        _ = restoreAutoMode(smc: smc)
+        restoreAutoMode(smc: smc)
 
         let queue = DispatchQueue(label: "com.fexxdev.Mystral.helper", qos: .userInitiated)
+        let server = SMCHelperServer(smc: smc, allowedUID: allowedUID, queue: queue, onRestart: {
+            // Exit and let the launchd daemon's KeepAlive relaunch the on-disk binary.
+            unlink(SMCIPC.socketPath)
+            exit(0)
+        })
 
         signal(SIGHUP, SIG_IGN)
-
         let sigSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
         signal(SIGTERM, SIG_IGN)
         sigSource.setEventHandler {
             logger.info("SMCHelper — SIGTERM received, restoring auto mode and cleaning up")
             restoreAutoMode(smc: smc)
-            cleanup()
+            server.stop()
             exit(0)
         }
         sigSource.resume()
 
-        dumpDiagnostics(smc: smc, ipc: ipc)
-
-        var consecutiveErrors = 0
-        var lastHeartbeat: Date?
-        var restoredAfterReadFailure = false
-        var ipcUnavailable = false
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: tickInterval, leeway: .milliseconds(100))
-        timer.setEventHandler {
-            // Reopened every tick so a recreated directory is picked up and re-validated.
-            let ipc = SMCIPC.openForHelper()
-            if ipc == nil, !ipcUnavailable {
-                logger.error("SMCHelper — IPC directory missing or unsafe; skipping commands and data")
-            }
-            ipcUnavailable = ipc == nil
-            if let ipc {
-                processCommands(smc: smc, ipc: ipc, lastHeartbeat: &lastHeartbeat)
-            }
-            if shouldRestoreForHeartbeat(lastHeartbeat: lastHeartbeat, now: Date(), timeout: heartbeatTimeout) {
-                logger.warning("SMCHelper — app heartbeat timed out; restoring automatic fan control")
-                ipc?.purgeCommands()
-                _ = restoreAutoMode(smc: smc)
-                lastHeartbeat = nil
-            }
-            do {
-                let sensors = try smc.getAllSensors()
-                let fans = try smc.getAllFans()
-                let data = SMCData(
-                    version: appVersion,
-                    sensors: sensors.map { .init(key: $0.id, name: $0.name, temperature: $0.temperature) },
-                    fans: fans.map { .init(id: $0.id, name: $0.name, currentRPM: $0.currentRPM,
-                                           targetRPM: $0.targetRPM, minRPM: $0.minRPM,
-                                           maxRPM: $0.maxRPM, mode: $0.mode.rawValue) }
-                )
-                let json = try JSONEncoder().encode(data)
-                ipc?.writeAtomically(json, named: SMCIPC.dataFileName)
-                if consecutiveErrors > 0 {
-                    logger.info("SMCHelper — recovered after \(consecutiveErrors) errors")
-                    consecutiveErrors = 0
-                }
-                restoredAfterReadFailure = false
-            } catch {
-                consecutiveErrors += 1
-                logger.error("SMCHelper — SMC read error (#\(consecutiveErrors)): \(error.localizedDescription, privacy: .public)")
-                if consecutiveErrors >= 3 && !restoredAfterReadFailure {
-                    ipc?.purgeCommands()
-                    _ = restoreAutoMode(smc: smc)
-                    lastHeartbeat = nil
-                    restoredAfterReadFailure = true
-                }
-            }
-        }
-        timer.resume()
-
         registerForSleepNotifications(smc: smc, queue: queue)
+        do {
+            try server.start()
+        } catch {
+            logger.error("SMCHelper — cannot open the socket: \(error.localizedDescription, privacy: .public)")
+            exit(1)
+        }
 
-        withExtendedLifetime(activityToken) {
+        withExtendedLifetime((activityToken, server, sigSource)) {
             dispatchMain()
         }
     }
 
     /// Registers the helper for system-power notifications so it restores auto fan mode
     /// just before the Mac sleeps (issue #2). Delivery is bound to the helper's serial
-    /// `queue`, so the callback never races the polling timer's SMC access.
+    /// `queue`, so the callback never races the server's SMC access.
     private static func registerForSleepNotifications(smc: SMCServiceProtocol, queue: DispatchQueue) {
         powerSMC = smc
         var notifyPort: IONotificationPortRef?
@@ -238,96 +190,6 @@ enum SMCHelperMode {
         default:
             return false // e.g. kIOMessageSystemHasPoweredOn — app's handleWake re-applies
         }
-    }
-
-    private static func dumpDiagnostics(smc: SMCService, ipc: HelperIPCDirectory) {
-        var log = "=== Mystral SMC Diagnostics ===\n"
-        log += "Running as uid: \(getuid())\n"
-        log += "Date: \(Date())\n\n"
-
-        let sampleKeys = ["Tp01", "Tp09", "Tg0a", "TaLP", "Ts0S", "TB1T", "TCMb", "TAOL", "TaTP"]
-        for key in sampleKeys {
-            do {
-                let (bytes, dataType, dataSize) = try smc.readRawBytes(key: key)
-                let typeStr = SMCKit.fourCharString(dataType)
-                let bytesHex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-                let value = try smc.readTemperature(key: key)
-                log += "Key: \(key) | type: \(typeStr) | size: \(dataSize) | bytes: [\(bytesHex)] | decoded: \(value)\n"
-            } catch {
-                log += "Key: \(key) | ERROR: \(error)\n"
-            }
-        }
-
-        log += "\n--- First 10 temperature keys with non-zero bytes ---\n"
-        if let tempKeys = try? smc.temperatureKeys() {
-            var found = 0
-            for key in tempKeys where found < 10 {
-                if let (bytes, dataType, dataSize) = try? smc.readRawBytes(key: key) {
-                    let typeStr = SMCKit.fourCharString(dataType)
-                    let bytesHex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-                    log += "Key: \(key) | type: \(typeStr) | size: \(dataSize) | bytes: [\(bytesHex)]\n"
-                    found += 1
-                }
-            }
-        }
-
-        log += "\n--- Fan control keys ---\n"
-        for key in ["FNum", "Ftst", "FS! ", "FS!!", "F0Ac", "F0Mn", "F0Mx", "F0Tg", "F0Md", "F1Ac", "F1Mn", "F1Mx", "F1Tg", "F1Md"] {
-            if let (bytes, dataType, dataSize) = try? smc.readRawBytes(key: key) {
-                let typeStr = SMCKit.fourCharString(dataType)
-                let bytesHex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-                let value = try? smc.readTemperature(key: key)
-                log += "Key: \(key) | type: \(typeStr) | size: \(dataSize) | bytes: [\(bytesHex)] | decoded: \(value ?? -1)\n"
-            }
-        }
-
-        ipc.writeAtomically(Data(log.utf8), named: SMCIPC.diagnosticFileName)
-    }
-
-    private static func processCommands(smc: SMCService, ipc: HelperIPCDirectory, lastHeartbeat: inout Date?) {
-        for name in ipc.commandFileNames() {
-            defer { ipc.removeCommand(named: name) }
-            guard let data = ipc.readCommand(named: name),
-                  let cmd = try? JSONDecoder().decode(Command.self, from: data) else {
-                logger.warning("SMCHelper — ignored untrusted or unreadable command file")
-                continue
-            }
-            guard cmd.isValid else {
-                logger.warning("SMCHelper — rejected invalid command \(cmd.action, privacy: .public)")
-                continue
-            }
-            do {
-                // isValid already bounds index and value for every action.
-                switch cmd.action {
-                case "heartbeat":
-                    lastHeartbeat = Date()
-                case "setFanSpeed":
-                    try smc.setFanSpeed(index: cmd.index, percentage: cmd.value ?? 0)
-                case "setFanMode":
-                    try smc.setFanMode(index: cmd.index, mode: FanMode(rawValue: Int(cmd.value ?? 0)) ?? .auto)
-                case "setForcedMode":
-                    let forced = (cmd.value ?? 0) > 0
-                    try smc.setForcedMode(fanCount: cmd.index, forced: forced)
-                    logger.info("SMCHelper — forced mode \(forced, privacy: .public) for \(cmd.index, privacy: .public) fans")
-                case "restart":
-                    // Exit and let the launchd daemon's KeepAlive relaunch the on-disk binary.
-                    logger.info("SMCHelper — restart command received, exiting for launchd relaunch")
-                    ipc.removeCommand(named: name)
-                    cleanup()
-                    exit(0)
-                default: break
-                }
-            } catch {
-                logger.error("SMCHelper — \(cmd.action, privacy: .public) fan=\(cmd.index, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-    }
-
-    private static func cleanup() {
-        guard let ipc = SMCIPC.openForHelper() else { return }
-        ipc.removeFile(named: SMCIPC.pidFileName)
-        ipc.removeFile(named: SMCIPC.dataFileName)
-        ipc.purgeCommands()
     }
 }
 

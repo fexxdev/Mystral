@@ -45,11 +45,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         } else {
             logger.info("Running as user — using SMCProxyService")
-            do {
-                try SMCIPC.prepareForApp()
-            } catch {
-                logger.error("Cannot secure helper IPC directory: \(error.localizedDescription, privacy: .public)")
-            }
             let proxy = SMCProxyService()
             smcProxy = proxy
             smcService = proxy
@@ -124,8 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if HelperDaemon.isInstalled(forExecutable: execPath, helperVersion: SMCHelperMode.helperRevision) {
             helperLaunchFailures = 0
-            // Only once the current plist is live: the old daemon would keep writing to an unlinked file.
-            SMCIPC.removeLegacyHelperLogs()
+            // Only once the current helper is live: an old one would write its files again.
+            SMCIPC.removeLegacyDirectory()
             return
         }
 
@@ -149,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             await MainActor.run {
                 if ok {
                     self.helperLaunchFailures = 0
-                    SMCIPC.removeLegacyHelperLogs()
+                    SMCIPC.removeLegacyDirectory()
                     logger.info("Helper daemon installed and running")
                 } else {
                     self.helperLaunchFailures += 1
@@ -245,7 +240,6 @@ enum HelperDaemon {
     /// True if the daemon and its root-owned helper tool match the current app build.
     static func isInstalled(
         forExecutable executablePath: String,
-        ipcDirectoryPath: String = SMCIPC.directoryPath,
         appVersion: String = SMCHelperMode.appVersion,
         helperVersion: String = SMCHelperMode.helperRevision
     ) -> Bool {
@@ -262,7 +256,6 @@ enum HelperDaemon {
             && args.dropFirst().first == "--smc-helper"
             && dict["StandardOutPath"] == nil
             && dict["StandardErrorPath"] == nil
-            && environment[SMCIPC.directoryEnvironmentKey] == ipcDirectoryPath
             && environment[SMCIPC.uidEnvironmentKey] == String(getuid())
             && environment[sourceEnvironmentKey] == executablePath
             && environment[SMCHelperMode.helperVersionEnvironmentKey] == appVersion
@@ -274,20 +267,16 @@ enum HelperDaemon {
     @discardableResult
     static func install(
         executablePath: String,
-        ipcDirectoryPath: String = SMCIPC.directoryPath,
         appVersion: String = SMCHelperMode.appVersion,
         helperVersion: String = SMCHelperMode.helperRevision
     ) -> Bool {
-        guard isAllowedExecutablePath(executablePath),
-              SMCIPC.isSecureDirectory(path: ipcDirectoryPath, expectedOwnerUID: getuid()),
-              SMCIPC.isSecureDirectory(path: URL(fileURLWithPath: ipcDirectoryPath).appendingPathComponent("commands").path, expectedOwnerUID: getuid()) else {
-            logger.error("Refusing helper install: executable or IPC directory is not trusted")
+        guard isAllowedExecutablePath(executablePath) else {
+            logger.error("Refusing helper install: executable is not trusted")
             return false
         }
 
         let plist = plistContents(
             sourceExecutablePath: executablePath,
-            ipcDirectoryPath: ipcDirectoryPath,
             appVersion: appVersion,
             helperVersion: helperVersion
         )
@@ -311,7 +300,6 @@ enum HelperDaemon {
         }
         return isInstalled(
             forExecutable: executablePath,
-            ipcDirectoryPath: ipcDirectoryPath,
             appVersion: appVersion,
             helperVersion: helperVersion
         )
@@ -449,11 +437,10 @@ enum HelperDaemon {
             && (executablePermissions & 0o022) == 0
     }
 
-    /// No StandardOutPath/StandardErrorPath: launchd would open them as root inside the
-    /// user-owned IPC directory. The helper logs through os.Logger instead.
+    /// No StandardOutPath/StandardErrorPath: the helper logs through os.Logger, and a log
+    /// file would be one more thing written to disk.
     static func plistContents(
         sourceExecutablePath: String,
-        ipcDirectoryPath: String,
         appVersion: String,
         helperVersion: String
     ) -> String {
@@ -465,7 +452,6 @@ enum HelperDaemon {
             .replacingOccurrences(of: "\"", with: "&quot;")
         }
         let escapedSourceExecutable = xmlEscape(sourceExecutablePath)
-        let escapedIPC = xmlEscape(ipcDirectoryPath)
         let escapedAppVersion = xmlEscape(appVersion)
         let escapedHelperVersion = xmlEscape(helperVersion)
         return """
@@ -490,8 +476,6 @@ enum HelperDaemon {
             <dict>
                 <key>LLVM_PROFILE_FILE</key>
                 <string>/dev/null</string>
-                <key>\(SMCIPC.directoryEnvironmentKey)</key>
-                <string>\(escapedIPC)</string>
                 <key>\(SMCIPC.uidEnvironmentKey)</key>
                 <string>\(getuid())</string>
                 <key>\(sourceEnvironmentKey)</key>

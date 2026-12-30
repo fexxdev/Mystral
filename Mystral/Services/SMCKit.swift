@@ -195,8 +195,10 @@ final class SMCKit: @unchecked Sendable {
     /// that can look like plausible temperatures. Apple Silicon publishes temperatures
     /// as `flt`; `sp78` is the older fixed-point form. macmon and mactop read `flt` only.
     func readTemperature(key: String) throws -> Double? {
-        let (bytes, dataType, _) = try readRawBytes(key: key)
+        // The type is cached, so a key of another type costs no SMC call at all.
+        let dataType = try readKeyInfo(key: Self.fourCharCode(key)).dataType
         guard dataType == DataType.flt || dataType == DataType.sp78 else { return nil }
+        let (bytes, _, _) = try readRawBytes(key: key)
         return try Self.decode(bytes: bytes, dataType: dataType, key: key)
     }
 

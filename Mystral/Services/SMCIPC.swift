@@ -1,229 +1,174 @@
 import Foundation
 import Darwin
 
-/// Private, per-user IPC storage shared by the app and its privileged helper.
+/// The channel between the app and its privileged helper: a Unix-domain socket.
 ///
-/// The helper receives this directory and its expected owner through launchd.
-/// It refuses to start when either value is missing or the directory is unsafe.
+/// Nothing here touches the disk while Mystral runs. Up to 1.1.10 the two exchanged
+/// files, several every two seconds, which added up to gigabytes written per day.
+///
+/// The socket lives in `/var/run`, where only root can create files, so no user process
+/// can plant something in its place. It is readable and writable by one user only, and
+/// each side checks who is at the other end.
+///
+/// A message is a 4-byte big-endian length followed by that many bytes of JSON. The app
+/// sends `SMCHelperMode.Command`s; only `read` has a reply, an `SMCHelperMode.SMCData`
+/// or an empty message when the SMC could not be read.
 enum SMCIPC {
-    static let directoryEnvironmentKey = "MYSTRAL_IPC_DIRECTORY"
     static let uidEnvironmentKey = "MYSTRAL_IPC_UID"
+    static let socketPath = "/var/run/com.fexxdev.Mystral.helper.sock"
 
-    static var directoryPath: String {
-        if let configured = ProcessInfo.processInfo.environment[directoryEnvironmentKey], !configured.isEmpty {
-            return configured
-        }
-        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Mystral", isDirectory: true)
-            .appendingPathComponent("ipc", isDirectory: true)
-            .path
-    }
-
-    static var dataPath: String { URL(fileURLWithPath: directoryPath).appendingPathComponent(dataFileName).path }
-    static var commandDirectoryPath: String { URL(fileURLWithPath: directoryPath).appendingPathComponent("commands", isDirectory: true).path }
-    static var pidPath: String { URL(fileURLWithPath: directoryPath).appendingPathComponent(pidFileName).path }
-    static var diagnosticPath: String { URL(fileURLWithPath: directoryPath).appendingPathComponent(diagnosticFileName).path }
-
-    static func prepareForApp() throws {
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: directoryPath, withIntermediateDirectories: true)
-        guard chmod(directoryPath, 0o700) == 0 else { throw IPCError.permissionDenied(directoryPath) }
-
-        try fm.createDirectory(atPath: commandDirectoryPath, withIntermediateDirectories: true)
-        guard chmod(commandDirectoryPath, 0o700) == 0 else { throw IPCError.permissionDenied(commandDirectoryPath) }
-
-        guard isSecureDirectory(path: directoryPath, expectedOwnerUID: getuid()),
-              isSecureDirectory(path: commandDirectoryPath, expectedOwnerUID: getuid()) else {
-            throw IPCError.insecureDirectory
-        }
-    }
-
-    static let dataFileName = "smc-data.json"
-    static let pidFileName = "helper.pid"
-    static let diagnosticFileName = "diagnostics.log"
-    static let legacyHelperLogNames = ["helper-stdout.log", "helper-stderr.log"]
-
-    /// Opens the IPC directory for the root helper, or nil when the launchd
-    /// configuration is missing or the directory is unsafe.
-    static func openForHelper() -> HelperIPCDirectory? {
-        guard let configuredPath = ProcessInfo.processInfo.environment[directoryEnvironmentKey],
-              configuredPath == directoryPath,
-              let uidString = ProcessInfo.processInfo.environment[uidEnvironmentKey],
-              let expectedUID = UInt32(uidString) else {
-            return nil
-        }
-        return HelperIPCDirectory(path: directoryPath, expectedOwnerUID: expectedUID)
-    }
-
-    /// Deletes the launchd log files older plists made root write into the IPC directory.
-    static func removeLegacyHelperLogs() {
-        for name in legacyHelperLogNames {
-            _ = unlink(URL(fileURLWithPath: directoryPath).appendingPathComponent(name).path)
-        }
-    }
-
-    static func isSecureDirectory(path: String, expectedOwnerUID: UInt32) -> Bool {
-        let url = URL(fileURLWithPath: path)
-        guard url.path == url.resolvingSymlinksInPath().path,
-              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              (attributes[.type] as? FileAttributeType) == .typeDirectory else {
-            return false
-        }
-
-        let ownerUID = (attributes[.ownerAccountID] as? NSNumber)?.uint32Value
-        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777
-        return ownerUID == expectedOwnerUID && (permissions & 0o077) == 0
-    }
-
-    static func isSecureDirectory(descriptor: Int32, expectedOwnerUID: UInt32) -> Bool {
-        var info = stat()
-        guard fstat(descriptor, &info) == 0 else { return false }
-        return (info.st_mode & S_IFMT) == S_IFDIR
-            && info.st_uid == expectedOwnerUID
-            && (info.st_mode & 0o077) == 0
-    }
+    static let maxCommandBytes = 4096
+    static let maxReplyBytes = 1 << 20
+    private static let headerBytes = 4
+    /// Room for a whole reply, so the sender does not have to wait for the reader.
+    private static let socketBufferBytes: Int32 = 256 * 1024
 
     enum IPCError: Error, LocalizedError {
-        case insecureDirectory
-        case permissionDenied(String)
+        case system(String, Int32)
+        case notConnected
+        case untrustedPeer
+        case invalidMessage
 
         var errorDescription: String? {
             switch self {
-            case .insecureDirectory:
-                "Mystral IPC directory has unsafe ownership or permissions"
-            case .permissionDenied(let path):
-                "Cannot secure Mystral IPC path: \(path)"
+            case .system(let call, let code): "\(call) failed: \(String(cString: strerror(code)))"
+            case .notConnected: "Not connected to the SMC helper"
+            case .untrustedPeer: "The process at the other end of the socket is not trusted"
+            case .invalidMessage: "Invalid message on the helper socket"
             }
         }
     }
-}
 
-/// Root-side handle on the user-owned IPC directory.
-///
-/// Ownership and mode are checked on the open descriptors, and every file operation is
-/// relative to them with O_NOFOLLOW, so swapping a path for a symlink cannot redirect root I/O.
-final class HelperIPCDirectory {
-    static let maxCommandBytes = 4096
+    // MARK: - Messages
 
-    private let directoryFD: Int32
-    private let commandsFD: Int32
-    private let expectedOwnerUID: UInt32
-
-    init?(path: String, expectedOwnerUID: UInt32) {
-        let directoryFD = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directoryFD >= 0 else { return nil }
-        guard SMCIPC.isSecureDirectory(descriptor: directoryFD, expectedOwnerUID: expectedOwnerUID) else {
-            close(directoryFD)
-            return nil
-        }
-        let commandsFD = openat(directoryFD, "commands", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard commandsFD >= 0 else {
-            close(directoryFD)
-            return nil
-        }
-        guard SMCIPC.isSecureDirectory(descriptor: commandsFD, expectedOwnerUID: expectedOwnerUID) else {
-            close(commandsFD)
-            close(directoryFD)
-            return nil
-        }
-        self.directoryFD = directoryFD
-        self.commandsFD = commandsFD
-        self.expectedOwnerUID = expectedOwnerUID
+    static func frame(_ payload: Data) -> Data {
+        var length = UInt32(payload.count).bigEndian
+        return Data(bytes: &length, count: headerBytes) + payload
     }
 
-    deinit {
-        close(commandsFD)
-        close(directoryFD)
+    /// Takes the first complete message out of `buffer`, or returns nil if more bytes are needed.
+    static func nextMessage(in buffer: inout Data, limit: Int) throws -> Data? {
+        guard buffer.count >= headerBytes else { return nil }
+        let length = buffer.prefix(headerBytes).reduce(0) { $0 << 8 | Int($1) }
+        guard length <= limit else { throw IPCError.invalidMessage }
+        guard buffer.count >= headerBytes + length else { return nil }
+        let message = Data(buffer.dropFirst(headerBytes).prefix(length))
+        buffer = Data(buffer.dropFirst(headerBytes + length))
+        return message
     }
 
-    /// Writes through a fresh O_EXCL temp file and renameat, which replaces a planted
-    /// symlink instead of following it.
-    @discardableResult
-    func writeAtomically(_ data: Data, named name: String) -> Bool {
-        guard Self.isPlainName(name) else { return false }
-        let temporaryName = ".\(name).\(UUID().uuidString).tmp"
-        let fd = openat(directoryFD, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { return false }
-        let written = Self.writeAll(data, to: fd) && fchmod(fd, 0o644) == 0
-        close(fd)
-        guard written, renameat(directoryFD, temporaryName, directoryFD, name) == 0 else {
-            unlinkat(directoryFD, temporaryName, 0)
-            return false
+    // MARK: - Sockets
+
+    static func makeSocket() throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw IPCError.system("socket", errno) }
+        configure(fd)
+        return fd
+    }
+
+    /// Accepted sockets need this too: they do not inherit every option.
+    static func configure(_ fd: Int32) {
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var on: Int32 = 1
+        // Writing to a peer that went away must be an error, not a signal that kills us.
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var size = socketBufferBytes
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    static func withAddress<Result>(
+        _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Result
+    ) throws -> Result {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            throw IPCError.system("socket path", ENAMETOOLONG)
         }
-        return true
-    }
-
-    func removeFile(named name: String) {
-        guard Self.isPlainName(name) else { return }
-        unlinkat(directoryFD, name, 0)
-    }
-
-    func commandFileNames() -> [String] {
-        let listingFD = dup(commandsFD)
-        guard listingFD >= 0, let directory = fdopendir(listingFD) else {
-            if listingFD >= 0 { close(listingFD) }
-            return []
-        }
-        defer { closedir(directory) }
-        rewinddir(directory)
-        var names: [String] = []
-        while let entry = readdir(directory) {
-            let name = withUnsafePointer(to: entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
-            if name.hasSuffix(".json"), Self.isPlainName(name) { names.append(name) }
         }
-        return names.sorted()
     }
 
-    /// Returns the command bytes only for a small regular file owned by the session user
-    /// and not writable by group or others.
-    func readCommand(named name: String) -> Data? {
-        guard Self.isPlainName(name) else { return nil }
-        let fd = openat(commandsFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_uid == expectedOwnerUID,
-              (info.st_mode & 0o022) == 0,
-              info.st_size >= 0, info.st_size <= Self.maxCommandBytes else {
-            return nil
-        }
-        var buffer = [UInt8](repeating: 0, count: Self.maxCommandBytes + 1)
-        let count = read(fd, &buffer, buffer.count)
-        guard count >= 0, count <= Self.maxCommandBytes else { return nil }
-        return Data(buffer[0..<count])
+    static func peerUID(of fd: Int32) -> uid_t? {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        return getpeereid(fd, &uid, &gid) == 0 ? uid : nil
     }
 
-    func removeCommand(named name: String) {
-        guard Self.isPlainName(name) else { return }
-        unlinkat(commandsFD, name, 0)
-    }
-
-    func purgeCommands() {
-        commandFileNames().forEach(removeCommand(named:))
-    }
-
-    static func isPlainName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
-    }
-
-    private static func writeAll(_ data: Data, to fd: Int32) -> Bool {
-        data.withUnsafeBytes { raw in
-            guard var pointer = raw.baseAddress else { return true }
-            var remaining = raw.count
-            while remaining > 0 {
-                let written = write(fd, pointer, remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    return false
+    /// Sends all of `data`, waiting at most `timeout` seconds for a reader that is behind.
+    static func send(_ data: Data, to fd: Int32, timeout: TimeInterval) throws {
+        try data.withUnsafeBytes { raw in
+            var sent = 0
+            while sent < raw.count {
+                let count = Darwin.send(fd, raw.baseAddress! + sent, raw.count - sent, MSG_DONTWAIT)
+                if count > 0 { sent += count; continue }
+                let code = errno
+                if count < 0, code == EINTR { continue }
+                guard count < 0, code == EAGAIN || code == ENOBUFS else { throw IPCError.system("send", code) }
+                guard wait(for: Int16(POLLOUT), on: fd, timeout: timeout) else {
+                    throw IPCError.system("send", ETIMEDOUT)
                 }
-                pointer += written
-                remaining -= written
             }
-            return true
         }
+    }
+
+    /// Waits for one whole message, at most `timeout` seconds between two pieces of it.
+    static func receive(from fd: Int32, limit: Int, timeout: TimeInterval) throws -> Data {
+        var buffer = Data()
+        while true {
+            if let message = try nextMessage(in: &buffer, limit: limit) { return message }
+            guard wait(for: Int16(POLLIN), on: fd, timeout: timeout) else {
+                throw IPCError.system("recv", ETIMEDOUT)
+            }
+            guard try receiveAvailable(from: fd, into: &buffer) else { throw IPCError.notConnected }
+        }
+    }
+
+    /// Appends what has arrived so far. False when the other end has closed.
+    static func receiveAvailable(from fd: Int32, into buffer: inout Data) throws -> Bool {
+        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let count = recv(fd, &chunk, chunk.count, MSG_DONTWAIT)
+            if count > 0 { buffer.append(contentsOf: chunk[0..<count]); return true }
+            if count == 0 { return false }
+            let code = errno
+            if code == EINTR { continue }
+            if code == EAGAIN { return true }
+            throw IPCError.system("recv", code)
+        }
+    }
+
+    private static func wait(for events: Int16, on fd: Int32, timeout: TimeInterval) -> Bool {
+        var descriptor = pollfd(fd: fd, events: events, revents: 0)
+        return poll(&descriptor, 1, Int32(timeout * 1000)) > 0
+    }
+
+    // MARK: - Files of older versions
+
+    static var legacyDirectoryPath: String {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Mystral/ipc", isDirectory: true).path
+    }
+
+    /// Deletes the files the app and the helper exchanged up to 1.1.10. Only those: a
+    /// directory with anything else in it stays.
+    static func removeLegacyDirectory(at path: String = legacyDirectoryPath) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: path) else { return }
+        let known: Set = ["smc-data.json", "helper.pid", "diagnostics.log", "helper-stdout.log", "helper-stderr.log"]
+        for name in names where known.contains(name) || (name.hasPrefix(".") && name.hasSuffix(".tmp")) {
+            _ = unlink("\(path)/\(name)")
+        }
+        let commands = "\(path)/commands"
+        for name in (try? fm.contentsOfDirectory(atPath: commands)) ?? [] where name.hasSuffix(".json") {
+            _ = unlink("\(commands)/\(name)")
+        }
+        _ = rmdir(commands)
+        _ = rmdir(path)
     }
 }

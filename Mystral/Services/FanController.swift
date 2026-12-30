@@ -128,24 +128,23 @@ final class FanController {
         }
         logger.info("start() — interval=\(self.pollingInterval, privacy: .public)s")
         isRunning = true
-        tick()
+        poll()
         let t = Timer(timeInterval: pollingInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+            Task { @MainActor in self?.poll() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         startHeartbeatIfNeeded()
     }
 
-    /// The longest the app may go between heartbeats. The helper gives the fans back
-    /// to macOS after `SMCHelperMode.heartbeatTimeout` and only looks every
-    /// `tickInterval`, so a heartbeat must land well inside that window.
+    /// The longest the app may go without a message to the helper, which gives the fans
+    /// back to macOS after `SMCHelperMode.heartbeatTimeout`.
     nonisolated static let heartbeatInterval: TimeInterval = 3
 
-    /// A polling tick sends a heartbeat, which is enough at the 2 s interval. At 5 s
-    /// and 10 s it is not: at 10 s the helper timed out between ticks and the fans
-    /// spent most of the time on automatic control. Those intervals get a separate
-    /// heartbeat. Returns its period, or nil when the ticks suffice.
+    /// Every polling tick asks the helper for readings, which is enough of a sign of life
+    /// at the 2 s interval. At 5 s and 10 s it is not: at 10 s the helper timed out between
+    /// ticks and the fans spent most of the time on automatic control. Those intervals get
+    /// a separate heartbeat. Returns its period, or nil when the ticks suffice.
     nonisolated static func heartbeatPeriod(forPollingInterval interval: TimeInterval) -> TimeInterval? {
         interval > heartbeatInterval ? heartbeatInterval : nil
     }
@@ -179,6 +178,28 @@ final class FanController {
         stop(); start()
     }
 
+    private var isPolling = false
+
+    /// Gets new readings from the helper, then runs a tick on them. The helper reads the
+    /// SMC only when asked, so nothing is read that no tick uses.
+    private func poll() {
+        guard let proxy = smcService as? SMCProxyService else {
+            tick()
+            return
+        }
+        guard !isPolling else { return }
+        isPolling = true
+        Task {
+            let isNewConnection = await proxy.refresh()
+            isPolling = false
+            if isNewConnection {
+                forcedModeSet = false
+                lastWrittenPct.removeAll()
+            }
+            if isRunning { tick() }
+        }
+    }
+
     private func tick() {
         let historyLimit = Self.historyLimit(forPollingInterval: pollingInterval)
         powerMonitor.sample(maxHistory: historyLimit, minimumInterval: pollingInterval / 2)
@@ -190,7 +211,6 @@ final class FanController {
                                   cpuFreshTicks: SensorHistoryStore.cpuFreshTicks(forPollingInterval: pollingInterval))
             sensors = newSensors
             fans = try smcService.getAllFans()
-            try smcService.heartbeat()
             logger.debug("tick — sensors=\(newSensors.count, privacy: .public), fans=\(self.fans.count, privacy: .public)")
 
             if consecutiveHelperFailures > 0 {
@@ -227,9 +247,6 @@ final class FanController {
         lastHelperRestartUptime = now
         forcedModeSet = false
         lastWrittenPct.removeAll()
-        if let proxy = smcService as? SMCProxyService {
-            proxy.purgeStaleCommands()
-        }
         helperRestarter?()
     }
 

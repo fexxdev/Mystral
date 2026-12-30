@@ -26,13 +26,13 @@ final class CurveInterpolationTests: XCTestCase {
     // MARK: - Heartbeat
 
     /// The helper hands the fans back to macOS when it hears nothing for
-    /// `heartbeatTimeout`, and it only looks every `tickInterval`. Whatever polling
+    /// `heartbeatTimeout`, and it checks every `watchdogInterval`. Whatever polling
     /// interval the user picks, a heartbeat must land inside that window. At 10 s
     /// polling the per-tick heartbeat did not, and the fans ran on automatic control.
     func testHeartbeatAlwaysBeatsTheHelperTimeout() {
         for polling in [2.0, 5.0, 10.0] {
             let gap = FanController.heartbeatPeriod(forPollingInterval: polling) ?? polling
-            XCTAssertLessThan(gap + SMCHelperMode.tickInterval, SMCHelperMode.heartbeatTimeout,
+            XCTAssertLessThan(gap + SMCHelperMode.watchdogInterval, SMCHelperMode.heartbeatTimeout,
                               "polling every \(polling) s leaves the helper without a heartbeat for too long")
         }
     }

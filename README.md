@@ -63,7 +63,7 @@ macOS keeps Apple Silicon fans quiet until the chip is already hot. Mystral lets
 ### 🛡 Reliable and safe
 - The SMC helper runs as a **launchd daemon**. It survives sleep and reboots, and it restarts itself if it dies. If it stops responding, the Dashboard shows a banner with a **Restart Helper** button.
 - **Signed in-app updates**: Mystral installs an update automatically only when its Ed25519 signature matches the release key built into the app.
-- Hardened runtime, a root-owned app bundle, and a private IPC directory between the app and the helper.
+- Hardened runtime, a root-owned app bundle, and a private socket between the app and the helper.
 
 ### 🌍 Languages
 English, Italiano and 简体中文. Mystral follows your macOS language, or pick one in **Settings → General → Language**; Mystral offers to restart and reopens on Settings. [Help translate it](CONTRIBUTING.md#translations).
@@ -152,17 +152,15 @@ flowchart LR
     end
     SMC[("Apple SMC<br/>sensors · fans · PSTR")]
 
-    IPC["Private IPC directory<br/>~/Library/Application Support/Mystral/ipc"]
-    App -- "fan commands" --> IPC
-    IPC -- "commands" --> Helper
-    Helper -- "readings" --> IPC
-    IPC -- "readings" --> App
+    App -- "fan commands" --> Helper
+    Helper -- "readings" --> App
     Helper <--> SMC
     App --> IOR
 ```
 
-- Writing fan speeds to the SMC needs root, so a small helper runs as a **launchd daemon** at `/Library/PrivilegedHelperTools/com.fexxdev.Mystral.helper`. It publishes sensor and fan readings and applies the fan commands the app sends.
-- App and helper share a user-owned directory with `0700` permissions. The helper opens every file in it without following symlinks, checks ownership, and validates every command (fan index, percentage and mode ranges) before acting on it.
+- Writing fan speeds to the SMC needs root, so a small helper runs as a **launchd daemon** at `/Library/PrivilegedHelperTools/com.fexxdev.Mystral.helper`. It reads sensors and fans when the app asks and applies the fan commands the app sends.
+- App and helper talk over a local socket that only your user can open. Each side checks who is at the other end, and the helper validates every command (fan index, percentage and mode ranges) before acting on it. Nothing they exchange is written to disk.
+- If the app quits or crashes, the helper hands the fans back to macOS at once; if it hangs, after 8 seconds.
 - On every polling tick the app reads temperatures, smooths them, interpolates the active curve and sends new target speeds when the change is larger than the deadband.
 - Before the Mac sleeps, the helper hands the fans back to macOS automatic mode. After wake, the app re-applies your curve.
 

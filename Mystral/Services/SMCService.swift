@@ -132,18 +132,6 @@ final class SMCService: SMCServiceProtocol, @unchecked Sendable {
         logger.info("Wake notification — cleared Ftst state and key info cache")
     }
 
-    func readRawBytes(key: String) throws -> (bytes: [UInt8], dataType: UInt32, dataSize: UInt32) {
-        try smc.readRawBytes(key: key)
-    }
-
-    func temperatureKeys() throws -> [String] {
-        try smc.temperatureKeys()
-    }
-
-    func keyExists(_ key: String) -> Bool {
-        smc.keyExists(key)
-    }
-
     private func unlockFanControl() throws {
         guard ftstAvailable else {
             ftstUnlocked = true

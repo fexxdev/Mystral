@@ -1,6 +1,6 @@
 # Mystral - Claude Code Notes
 
-Mystral is a macOS menu bar app that controls fan curves and shows temperatures and power on Apple Silicon Macs. Swift 6, SwiftUI, no kernel extension. A root helper (the same binary run with `--smc-helper`) talks to the SMC; the app talks to the helper through files.
+Mystral is a macOS menu bar app that controls fan curves and shows temperatures and power on Apple Silicon Macs. Swift 6, SwiftUI, no kernel extension. A root helper (the same binary run with `--smc-helper`) talks to the SMC; the app talks to the helper over a Unix socket.
 
 How the system works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Read it before changing anything in `Mystral/Services`. Contributor-facing rules are in [CONTRIBUTING.md](CONTRIBUTING.md). Code, comments, commits and docs are in English.
 
@@ -44,6 +44,10 @@ This project has shipped wrong facts copied from code or other tools: a firmware
 - The fan curve's default temperature is the hottest CPU point (`defaultDrivingTemperature`): the highest of `TCMz` and the cluster sensors that count as current. M5 and M6 have no `TCMz`, and on M4 Pro/Max `TCMz` alone drops 15–20 °C for a tick when the cluster switches off.
 - Core counts and core types come from `sysctl` (`hw.nperflevels`, `hw.perflevelN.name`), never from sensor counts and never assumed to be P + E.
 
+## Disk
+
+Mystral runs all day, so anything done per tick is done 43,000 times a day. Nothing on the polling path may write or read a file, in the app or in the helper, and the helper reads the SMC only when the app asks. macOS files a report at 2.1 GB of writes in 24 hours, and counts at least one 16 KB page for a file of 60 bytes. Both processes run the same executable, so such a report can show the helper's path for the app: check the PID. `testPollingWritesNothingToDisk` guards the socket; for the whole app compare `ri_logical_writes` from `proc_pid_rusage` over a minute.
+
 ## Power
 
 CPU/GPU watts come from IOReport: the AppleCLPC energy counters on macOS 27 (table ported from macmon, keyed by driver bundle, valid for macOS 27 only), the "Energy Model" group otherwise. When Apple ships a new major macOS, check macmon's `src/clpc.rs` for a new table before assuming the old one applies.
@@ -69,8 +73,12 @@ open -a /Applications/Mystral.app
 ```
 
 - While Mystral is quit the fans are on macOS automatic control. If the install is cancelled, reopen the app right away.
-- The helper is reinstalled only when `CFBundleVersion` changes. To test helper-side changes (anything in `SMCService`, `SMCKit`, `SMCHelperMode`, `SMCIPC`) locally, set the built app's `CFBundleVersion` to a value such as `28.2` with PlistBuddy before signing. Never use the next release's integer, and never commit that change.
-- After installing, check `~/Library/Application Support/Mystral/ipc/smc-data.json`: it is rewritten every 2 s, and each fan's `mode` returns to `1` (forced) within about 10 s.
+- The helper is reinstalled only when `CFBundleVersion` changes. To test helper-side changes (anything in `SMCService`, `SMCKit`, `SMCHelperMode`, `SMCHelperServer`, `SMCIPC`) locally, set the built app's `CFBundleVersion` to a value such as `28.2` with PlistBuddy before signing. Never use the next release's integer, and never commit that change.
+- After installing, ask the helper for its readings: each fan's `mode` returns to `1` (forced) within about 10 s.
+
+  ```bash
+  python3 -c 'import socket,struct,json;s=socket.socket(socket.AF_UNIX);s.connect("/var/run/com.fexxdev.Mystral.helper.sock");m=b"{\"action\":\"read\",\"index\":0}";s.sendall(struct.pack(">I",len(m))+m);f=s.makefile("rb");print(json.loads(f.read(struct.unpack(">I",f.read(4))[0]))["fans"])'
+  ```
 - Screen capture and accessibility are usually not granted. To look at a view, render it off-screen in a temporary test (`NSHostingView` + `cacheDisplay`).
 
 ## Temporary Probes

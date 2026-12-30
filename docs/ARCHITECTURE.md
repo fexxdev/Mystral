@@ -11,7 +11,7 @@ Mystral is one binary that runs as two processes.
 | **App** (`Mystral.app`) | the user | the user, or login items | UI, fan curves, power readings, alerts, updates |
 | **Helper** (same binary with `--smc-helper`) | root | launchd (`com.fexxdev.Mystral.helper`) | reads sensors and fans from the SMC, writes fan speeds |
 
-Writing fan speeds to the SMC needs root. Everything else runs as the user. The two processes share a private directory and talk through files in it.
+Writing fan speeds to the SMC needs root. Everything else runs as the user. The two processes talk over a Unix-domain socket. Nothing they exchange is written to disk.
 
 ```mermaid
 flowchart LR
@@ -23,9 +23,8 @@ flowchart LR
         Helper["SMC helper"]
     end
     SMC[("Apple SMC")]
-    IPC["~/Library/Application Support/Mystral/ipc"]
-    App -- "commands/*.json" --> IPC --> Helper
-    Helper -- "smc-data.json" --> IPC --> App
+    App -- "commands, read requests" --> Helper
+    Helper -- "readings" --> App
     Helper <--> SMC
     App --> IOR
     App -. "PSTR (read-only)" .-> SMC
@@ -50,7 +49,7 @@ Source layout:
 
 1. Takes an activity assertion so App Nap does not slow the timers.
 2. Creates `ProfileManager` (presets from the bundle, custom profiles from disk).
-3. Prepares the IPC directory and creates `SMCProxyService`, then checks the helper (`ensureHelperInstalled`). If the daemon is missing or out of date it installs it, which asks for an administrator password.
+3. Creates `SMCProxyService`, then checks the helper (`ensureHelperInstalled`). If the daemon is missing or out of date it installs it, which asks for an administrator password.
 4. Creates `FanController`, applies saved settings, then `ProfileAutoSwitcher`, `AlertManager`, `MenuBarManager` and `UpdateChecker`.
 5. Starts the polling loop.
 
@@ -61,52 +60,52 @@ With `--open-settings` the main window opens on Settings (used after a language 
 Installed by the app as a launchd daemon:
 
 - Binary: `/Library/PrivilegedHelperTools/com.fexxdev.Mystral.helper`, a root-owned copy of the app's executable.
-- Plist: `/Library/LaunchDaemons/com.fexxdev.Mystral.helper.plist`, `KeepAlive`, with the IPC directory, the user's uid, the app version and the build number in its environment.
-- The app considers the helper current only when the plist matches the running app: executable path, IPC directory, uid, version and **build number** (`CFBundleVersion`). A new build number therefore reinstalls the helper, and nothing else does.
+- Plist: `/Library/LaunchDaemons/com.fexxdev.Mystral.helper.plist`, `KeepAlive`, with the user's uid, the app version and the build number in its environment.
+- The app considers the helper current only when the plist matches the running app: executable path, uid, version and **build number** (`CFBundleVersion`). A new build number therefore reinstalls the helper, and nothing else does.
 - The app bundle in `/Applications` is made root-owned, so no other program running as the user can replace the binary the helper is copied from.
 
-Every 2 seconds (`SMCHelperMode.tickInterval`) the helper:
+The helper does nothing on its own. It reads the SMC when the app asks for readings, applies the commands it receives, and with no app connected it runs no timer at all.
 
-1. Opens the IPC directory and checks its owner and mode. Files are opened through directory descriptors with `O_NOFOLLOW`.
-2. Reads and deletes the command files, ignoring any over 4 KB or failing validation.
-3. Hands the fans back to macOS if no heartbeat arrived for 8 seconds (`heartbeatTimeout`).
-4. Reads every temperature and fan from the SMC and writes `smc-data.json` atomically.
+It hands the fans back to macOS when:
 
-After three failed SMC reads in a row it also restores automatic control. Before the Mac sleeps it restores automatic control so fans do not stay pinned at the last speed.
+- the last connection closes, because the app quit or crashed;
+- no message arrived for 8 seconds (`heartbeatTimeout`), because the app hangs. It drops the connection too;
+- three SMC reads in a row failed. It drops the connection too;
+- the Mac is about to sleep, so fans do not stay pinned at the last speed;
+- it starts or stops itself.
 
-### IPC files
+An app that is still there reconnects at its next tick. It takes a new connection to mean that it lost the fans, and sets forced mode again.
 
-In `~/Library/Application Support/Mystral/ipc` (mode `0700`, owned by the user):
+### The socket
 
-| File | Written by | Contents |
-|---|---|---|
-| `smc-data.json` | helper | `version`, `sensors` (`key`, `name`, `temperature`), `fans` (`id`, `name`, `currentRPM`, `targetRPM`, `minRPM`, `maxRPM`, `mode`) |
-| `commands/*.json` | app | one command each |
-| `helper.pid` | helper | its pid |
-| `diagnostics.log` | helper | SMC key dump written at start |
+`/var/run/com.fexxdev.Mystral.helper.sock` (`SMCIPC`), created by the helper with mode `0600` and owned by the user. Only root can create files in `/var/run`, so no user process can put its own socket there. The helper accepts connections from that user's uid only, and the app talks only to a process running as root.
 
-Commands (`SMCHelperMode.Command`):
+A message is a 4-byte big-endian length and that many bytes of JSON. The helper closes a connection that sends more than 4 KB or a command that fails validation. Commands (`SMCHelperMode.Command`):
 
 | `action` | `index` | `value` |
 |---|---|---|
+| `read` | 0 | none. The only command with a reply |
 | `heartbeat` | 0 | none |
 | `setFanSpeed` | fan 0–7 | percent 0–100 |
 | `setFanMode` | fan 0–7 | 0 automatic, 1 forced |
 | `setForcedMode` | fan count 1–8 | 0 or 1 |
 | `restart` | 0 | none (the helper exits; launchd restarts it) |
 
-The app treats the helper as unresponsive when `smc-data.json` is more than 10 seconds old, with grace periods after launch and after wake. It then shows a banner, retries the install up to three times, and tries again every 12 hours.
+The reply (`SMCHelperMode.SMCData`) has `sensors` (`key`, `temperature`) and `fans` (`id`, `name`, `currentRPM`, `targetRPM`, `minRPM`, `maxRPM`, `mode`), about 10 KB on an M3 Pro. It is empty when the SMC could not be read.
+
+The app treats the helper as unresponsive when its last readings are more than 10 seconds old, with grace periods after launch and after wake. It then shows a banner, retries the install up to three times, and tries again every 12 hours.
+
+Up to 1.1.10 the two processes exchanged files in `~/Library/Application Support/Mystral/ipc`: a new file per command, and the readings rewritten every 2 seconds. The app alone wrote 2.6 GB per day, enough for macOS to file a disk-writes report. `testPollingWritesNothingToDisk` keeps that from coming back. The app deletes the old directory once the new helper runs.
 
 ## The polling loop
 
-`FanController.tick()` runs every polling interval (2, 5 or 10 seconds):
+Every polling interval (2, 5 or 10 seconds) `FanController.poll()` asks the helper for readings and then runs `tick()` on them:
 
 1. `PowerMonitor.sample` reads power.
-2. Reads sensors and fans from the helper's data and carries each sensor's history forward.
-3. Sends a heartbeat.
-4. Re-asserts forced mode when needed: once after start or wake, and every fifth tick while "Aggressively re-assert manual control" is on.
-5. Resolves the driving temperature, smooths it (EMA, default α 0.3), interpolates the active profile's curve, applies the minimum fan speed, and writes a new speed only when it differs from the last written one by more than the deadband (default 3%).
-6. Evaluates alerts.
+2. Takes the sensors and fans just received and carries each sensor's history forward.
+3. Re-asserts forced mode when needed: once after start, wake or a new helper connection, and every fifth tick while "Aggressively re-assert manual control" is on.
+4. Resolves the driving temperature, smooths it (EMA, default α 0.3), interpolates the active profile's curve, applies the minimum fan speed, and writes a new speed only when it differs from the last written one by more than the deadband (default 3%).
+5. Evaluates alerts.
 
 Because the helper times out after 8 seconds, polling intervals above 3 seconds also run a separate heartbeat every 3 seconds (`FanController.heartbeatPeriod`).
 
@@ -228,7 +227,7 @@ A release installs itself only if it has a DMG **and** a `.sig` next to it, and 
 | `/Library/PrivilegedHelperTools/com.fexxdev.Mystral.helper` | Helper binary |
 | `/Library/LaunchDaemons/com.fexxdev.Mystral.helper.plist` | Helper daemon definition |
 | `~/Library/Application Support/Mystral/profiles` | Custom profiles |
-| `~/Library/Application Support/Mystral/ipc` | App ↔ helper files |
+| `/var/run/com.fexxdev.Mystral.helper.sock` | App ↔ helper socket |
 
 Logs go to the unified log under subsystem `com.fexxdev.Mystral`.
 

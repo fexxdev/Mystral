@@ -11,6 +11,7 @@
 		087F37A5A74965FBC32E170C /* SensorsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0FEEE75B02FC262F7E93DA5 /* SensorsView.swift */; };
 		0931DA9FD9A6DF2B5C1DDCFD /* SMCIPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A73DF33BB8A7747E548544D /* SMCIPC.swift */; };
 		0DB5B4CC35587BF02A1830FB /* SMCProxyService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1D1A2E70A200040B2020DA5 /* SMCProxyService.swift */; };
+		0ED5CA54C209FA300E46ABD7 /* SMCHelperSocketTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4255901FD5B6D71A6A5BDB /* SMCHelperSocketTests.swift */; };
 		14F963889C40BB573B7C85B0 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6E40345530F6EBC95C639FE /* main.swift */; };
 		174795211D840BB7A70320B0 /* SensorTraceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 718FA4A378FDA57E9AD91515 /* SensorTraceTests.swift */; };
 		1F17A09E0B12AFF9DDB990E1 /* HardwareInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CCE7887A29FE406A8DC1F87 /* HardwareInfo.swift */; };
@@ -22,6 +23,7 @@
 		30D6D3BE7454C72C20441CD8 /* PowerMonitorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEAC1D7536B09515F3F8E889 /* PowerMonitorTests.swift */; };
 		3257E50BB400D6B76FD40F90 /* CurveInterpolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7803D3A88F6FE0C25AD383D5 /* CurveInterpolationTests.swift */; };
 		389E6E4A65DB1DD85F0583D2 /* SensorTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCB869D8E2E0949BC5E8D93E /* SensorTrace.swift */; };
+		3B4EFD445AD8DD671A5E9195 /* SMCHelperConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5BE14650166319129621842 /* SMCHelperConnection.swift */; };
 		3BB787CFA3AB97F1DFDF5CB4 /* UpdateSignature.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44A0A7E5C6E56BB0C0A77FA5 /* UpdateSignature.swift */; };
 		3D66717DD0F5B7FE2463E52D /* AppLanguageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5774E3FFA6A27C0B9927E018 /* AppLanguageTests.swift */; };
 		41F0C24AABCC1A8DA9906D19 /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A64319980C33FE2804285A28 /* UpdateChecker.swift */; };
@@ -64,6 +66,7 @@
 		DE890C91E8FE4C7F45632577 /* SettingsDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CBF7C4452D1A30B8EBC939C /* SettingsDefaultsTests.swift */; };
 		DFF2CDB314AE582DA1BF5566 /* StressTester.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1EFCA98618725CFF71FBF44 /* StressTester.swift */; };
 		E8B5AC4AE236301F73984345 /* FanController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9EA4F8C6E8D825A5768015E /* FanController.swift */; };
+		E95E3DDAD993D67CB70B40F6 /* SMCHelperServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3BFD05E4DDC7AB192C762AC /* SMCHelperServer.swift */; };
 		EBD1DD4A2391005EE603140D /* IOReportPower.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54DA23ACC945EF50541CBE01 /* IOReportPower.swift */; };
 		F043C27F29A95684188E630A /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1492F8F118B5D2787454874D /* SettingsView.swift */; };
 		F37A65C45E16DC4F9FE3BA49 /* AppRelauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3854DF0A42EADDE116072B8 /* AppRelauncher.swift */; };
@@ -124,6 +127,7 @@
 		95F8BC552F6E77FDDCB62E15 /* ProfileModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileModelTests.swift; sourceTree = "<group>"; };
 		A09D26FD6962AB532CC56157 /* ProfileManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileManagerTests.swift; sourceTree = "<group>"; };
 		A1EFCA98618725CFF71FBF44 /* StressTester.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StressTester.swift; sourceTree = "<group>"; };
+		A5BE14650166319129621842 /* SMCHelperConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMCHelperConnection.swift; sourceTree = "<group>"; };
 		A64319980C33FE2804285A28 /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
 		A9CC93D0D514DBB473923BF1 /* Profile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Profile.swift; sourceTree = "<group>"; };
 		AE7DD7E0E7A61390B45908D9 /* AlertManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertManager.swift; sourceTree = "<group>"; };
@@ -141,8 +145,10 @@
 		D68DB9433083EBABDD2C7E52 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		D6A51BBA4FEA1DFBDEEB8721 /* SMCServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMCServiceTests.swift; sourceTree = "<group>"; };
 		D9EA4F8C6E8D825A5768015E /* FanController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FanController.swift; sourceTree = "<group>"; };
+		DA4255901FD5B6D71A6A5BDB /* SMCHelperSocketTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMCHelperSocketTests.swift; sourceTree = "<group>"; };
 		DEAC1D7536B09515F3F8E889 /* PowerMonitorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerMonitorTests.swift; sourceTree = "<group>"; };
 		E3854DF0A42EADDE116072B8 /* AppRelauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRelauncher.swift; sourceTree = "<group>"; };
+		E3BFD05E4DDC7AB192C762AC /* SMCHelperServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMCHelperServer.swift; sourceTree = "<group>"; };
 		E421B4BADAD871CBC640E4A0 /* ProfilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfilesView.swift; sourceTree = "<group>"; };
 		E89A1E7CBCF574962A0046CD /* ProfileAdvancedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileAdvancedTests.swift; sourceTree = "<group>"; };
 		EFEF813E6B23F5657EE07821 /* IOReportPowerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOReportPowerTests.swift; sourceTree = "<group>"; };
@@ -215,7 +221,9 @@
 				B1704CD9C898267DFA1A539A /* ProfileManager.swift */,
 				D55974A74B43876077772D5D /* SensorRegistry.swift */,
 				BCB869D8E2E0949BC5E8D93E /* SensorTrace.swift */,
+				A5BE14650166319129621842 /* SMCHelperConnection.swift */,
 				93CF7452AAC9270DEEE70F65 /* SMCHelperMode.swift */,
+				E3BFD05E4DDC7AB192C762AC /* SMCHelperServer.swift */,
 				2A73DF33BB8A7747E548544D /* SMCIPC.swift */,
 				39DEB194BD8B7268EA696A8B /* SMCKit.swift */,
 				B1D1A2E70A200040B2020DA5 /* SMCProxyService.swift */,
@@ -289,6 +297,7 @@
 				F396958B870BBA4EAA4FDF95 /* SensorTests.swift */,
 				718FA4A378FDA57E9AD91515 /* SensorTraceTests.swift */,
 				3CBF7C4452D1A30B8EBC939C /* SettingsDefaultsTests.swift */,
+				DA4255901FD5B6D71A6A5BDB /* SMCHelperSocketTests.swift */,
 				D6A51BBA4FEA1DFBDEEB8721 /* SMCServiceTests.swift */,
 				BBE82D2E1AA435C8483C62EB /* StressTesterTests.swift */,
 				3BB185629721AEFDE98BE0DF /* UpdateCheckerTests.swift */,
@@ -412,7 +421,9 @@
 				83AF1B971B28BA878E620BA0 /* ProfileAutoSwitcher.swift in Sources */,
 				BA5D2794F2D30FDA9C732C35 /* ProfileManager.swift in Sources */,
 				6E94234F55A4F8ED3AA0E835 /* ProfilesView.swift in Sources */,
+				3B4EFD445AD8DD671A5E9195 /* SMCHelperConnection.swift in Sources */,
 				67C3F3419C50912ECEE40382 /* SMCHelperMode.swift in Sources */,
+				E95E3DDAD993D67CB70B40F6 /* SMCHelperServer.swift in Sources */,
 				0931DA9FD9A6DF2B5C1DDCFD /* SMCIPC.swift in Sources */,
 				899EF7962938FA899A4AA954 /* SMCKit.swift in Sources */,
 				0DB5B4CC35587BF02A1830FB /* SMCProxyService.swift in Sources */,
@@ -446,6 +457,7 @@
 				F685D8F6FB3BB488202500E1 /* ProfileAdvancedTests.swift in Sources */,
 				83C04FD2D6DE19D4276ECFEE /* ProfileManagerTests.swift in Sources */,
 				FF405D1DFA0A96D97798D6C5 /* ProfileModelTests.swift in Sources */,
+				0ED5CA54C209FA300E46ABD7 /* SMCHelperSocketTests.swift in Sources */,
 				9749F172B278C7C00382A6E3 /* SMCServiceTests.swift in Sources */,
 				2597AC1634E722BD0B0A9692 /* SensorRegistryTests.swift in Sources */,
 				B9D70EFE61A693B14E15AA96 /* SensorTests.swift in Sources */,
